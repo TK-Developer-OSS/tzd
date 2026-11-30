@@ -2871,6 +2871,53 @@ hp_store_mark (tree l, tree type, location_t loc)
   return addr ? hp_access (addr, TYPE_SIZE_UNIT (type), false, loc) : NULL_TREE;
 }
 
+/* String parts (task #82, TK 2026-11-29; -ftzd-strpart, experimental).
+   A program that packs C strings back to back into one malloc'd block
+   (an arena: PHP-FPM's request variables, CVE-2019-11043) hands out
+   pointers into the block, and each carries the bounds of the whole
+   block: a pointer computed a few bytes before one string still lies in
+   bounds and writes the string before it.  A char pointer returned from a
+   function is the hand-out point: when it points into a heap block, past
+   the block's start, right after a byte that was written and is NUL (the
+   end of the string before it), it is the start of a part, and the lower
+   end of its bounds is moved up to it (tzd_hp_part).  The upper end stays
+   the end of the block.  */
+static GTY(()) tree hp_part_decl;
+
+static ex
+strpart_narrow (ex e, location_t loc)
+{
+  if (!flag_tzd_strpart || !heap_map_p () || !current_function_decl
+      || static_init_depth || unevaluated || bad (e) || !TZD_MPTR_P (e.type)
+      || null_mptr_p (e))
+    return e;
+  tree t = TYPE_MAIN_VARIANT (TZD_MPTR_TARGET (e.type));
+  if (t != char_type_node && t != signed_char_type_node
+      && t != unsigned_char_type_node)
+    return e;
+  init_hp_decls ();
+  if (!hp_part_decl)
+    hp_part_decl = libd_decl ("tzd_hp_part",
+			      build_function_type_list (ptr_type_node,
+							const_ptr_type_node,
+							const_ptr_type_node,
+							size_type_node,
+							NULL_TREE));
+  e = rvalue (e, loc);
+  parts (e);
+  tree pa = fold_convert (const_ptr_type_node, e.pa);
+  tree pb = fold_convert (const_ptr_type_node, e.pb);
+  tree call = build_call_expr_loc (loc, hp_part_decl, 3, pa, pb, e.ps);
+  tree nb = save_expr (build3 (COND_EXPR, ptr_type_node, hp_in (hp_off (e.pb)),
+			       call, fold_convert (ptr_type_node, e.pb)));
+  tree end = fold_build_pointer_plus (fold_convert (ptr_type_node, e.pb),
+				      e.ps);
+  tree ns = fold_convert (size_type_node,
+			  fold_build2 (POINTER_DIFF_EXPR, ptrdiff_type_node,
+				       end, nb));
+  return mk_parts (e.type, e.pa, nb, ns);
+}
+
 static ex convert_to (ex e, tree type, location_t loc, bool explicit_p = false);
 
 /* Managed pointer A passed to a host function as raw pointer type RAW (a
@@ -3526,8 +3573,18 @@ convert_to (ex e, tree type, location_t loc, bool explicit_p)
 	     integer carried in a void pointer (thread and callback
 	     arguments), which reaches no bytes either (an access through it,
 	     after any cast, still traps).  Unevaluated operands (sizeof,
-	     typeof: the kernel's __is_constexpr) make no address.  */
-	  if (!flag_tzd_kernel && !unevaluated)
+	     typeof: the kernel's __is_constexpr) make no address, and
+	     neither does a function-pointer thunk: a function taking a
+	     pointer cast to a type that passes an integer there (bash's
+	     INVALID_SIGNAL_HANDLER, a function cast to a signal handler)
+	     gets the integer as a pointer that reaches no bytes.  */
+	  if (!flag_tzd_kernel && !unevaluated
+	      && !(current_function_decl
+		   && DECL_ARTIFICIAL (current_function_decl)
+		   && DECL_NAME (current_function_decl)
+		   && !strncmp (IDENTIFIER_POINTER
+				  (DECL_NAME (current_function_decl)),
+				"__tzd_thunk.", 12)))
 	    {
 	      tree c = e.t;
 	      STRIP_NOPS (c);
@@ -11639,6 +11696,8 @@ parse_statement (void)
 	  e = convert_to (e, rtype, loc);
 	  if (bad (e))
 	    return;
+	  if (!cur_fn->delegate)
+	    e = strpart_narrow (e, loc);
 	  add_stmt_tzd (build1_loc (loc, RETURN_EXPR, void_type_node,
 				    build2 (MODIFY_EXPR, rtype, res,
 					    value (e))));

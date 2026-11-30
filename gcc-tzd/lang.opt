@@ -12,6 +12,10 @@ ftzd-delegate-unit
 Common Var(flag_tzd_delegate_unit) Init(0)
 Library code (libc2d's Managed C parts, task #79): the unit's functions write with their callers' permission, so their own stores are not tested against write groups; their callers test the pointer arguments.  Such a unit cannot declare a write group.
 
+ftzd-strpart
+Common Var(flag_tzd_strpart) Init(0)
+Experimental (task #82): a char pointer returned from a function that points into a heap block right after a written NUL (a part of a string pool, such as an arena packing C strings back to back) gets that position as the lower end of its bounds: it cannot reach the strings before it.
+
 ftzd-mpx
 Common Var(flag_tzd_mpx) Init(0)
 Experimental: check pointer bounds with Intel MPX instructions (bndmk, bndcl, bndcu; Skylake to Comet Lake) instead of compare and branch.  User programs only; the program stops at start-up when the CPU or the OS does not provide MPX.

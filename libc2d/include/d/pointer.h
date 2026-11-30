@@ -52,6 +52,7 @@ void  tzd_hp_read(const void *p, tzd_size_t n);
 void *tzd_hp_handout(void *addr, const void *base, tzd_size_t size);
 void  tzd_hp_copy(void *dst, const void *src, tzd_size_t n);
 int   tzd_hp_live(const void *p);
+void *tzd_hp_part(const void *addr, const void *base, tzd_size_t size);
 
 /* Write groups (task #79; libc2d group.c): FN stores at ADDR, which lies
    in section tzd_grp.  Traps unless FN is a writer of the object there.  */

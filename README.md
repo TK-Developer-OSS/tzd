@@ -91,13 +91,14 @@ TzD's other checks all ask whether a pointer may touch the memory (out of bounds
 | 23 | OpenSSL (MDC2) | CVE-2016-6303 | `num + len < BLOCK` wraps around | crash | **stopped** |
 | 24 | OpenSSL (BN_bn2dec) | CVE-2016-2182 | unchecked error keeps a store loop running past its array | corrupted | **stopped** |
 | 25 | OpenSSL (statem) | CVE-2016-6309 | pointer into a buffer kept across a moving realloc | corrupted | **stopped** (use after free) |
-| 26 | PHP-FPM | CVE-2019-11043 | pointer computed before an empty string, inside an arena | corrupted | **not stopped** (gap) |
+| 26 | PHP-FPM | CVE-2019-11043 | pointer computed before an empty string, inside an arena | corrupted | **not stopped** by default; **stopped** with `-ftzd-strpart` (experimental) |
 | 27 | PHP (wddx) | CVE-2016-5772 | name freed in a handler and again at cleanup | confused | **stopped** (double free) |
 | 28 | PHP (phar) | CVE-2019-9021 | search from offset 1 with the full length reads past the name | leaked | **stopped** |
 
 GCC -O0: plain GCC, no stack protector, no `_FORTIFY_SOURCE`. "Corrupted": other data was rewritten; "confused": two objects ended up sharing memory; "leaked": neighbouring data was read. In every test case the corrected program also runs to the end under TzD (no false positive).
 
-- **The gap (26):** PHP-FPM keeps request variables one after another in an arena, one malloc'd block. A pointer into it carries the bounds of the whole block, so a pointer a few bytes before one variable is still in bounds and writes the previous variable. TzD sees one object where the program has many. A way for an allocator to hand out pointers with narrower bounds is needed (open).
+- **The gap (26):** PHP-FPM keeps request variables one after another in an arena, one malloc'd block. A pointer into it carries the bounds of the whole block, so a pointer a few bytes before one variable is still in bounds and writes the previous variable. The bounds check runs, but its bounds are the whole block: TzD sees one object where the program has many.
+- **String parts (`-ftzd-strpart`, experimental, off by default; 2026-11-29):** a block into which several C strings are written is composite data. A `char` pointer returned from a function that points into a heap block, past its start, right after a NUL that was written there, is taken as the start of a part: its bounds start there, so it cannot reach the strings before it. With it, 26 is stopped; the other 27 test cases and the Juliet subset give the same results as without it (no correct program stopped). Not covered yet: an overflow forward into the next part (the upper bound stays the end of the block), pools of structures (they write no NUL), the first part of a block, and the reuse of a pool for the next request.
 
 Target CVEs (all rated 9.8 by NVD, CVSS v3):
 
@@ -111,7 +112,7 @@ This is a research environment. Do not treat it as proven safe.
 
 - **Do not use it in production.** Linux, OpenSSH, bash and the rest built with TzD are not meant for the public internet. The guest's root password is `tzd` by default, and ports are forwarded to 127.0.0.1 on the host only. Do not expose them.
 - **Nothing outside the bounds checks is protected.** TzD checks only code compiled by TzD. The host C library, the parts of libc2d written in plain C, the kernel's assembly, and places made exceptions by `#pragma tzd` are outside the checks. The exceptions are listed in `tests/*/tzd-*.h`.
-- **Internal pools are not seen through.** A program that carves its own pool out of one malloc'd block (PHP's emalloc, nginx and APR pools) looks like one object to TzD: an overflow from one part into the next is not seen unless the allocator states the parts (Apache 1.3's pool does, through a patch). See test case 26 in [CVE shapes](#cve-shapes-nine-cvss-98-vulnerabilities).
+- **Internal pools are not seen through.** A program that carves its own pool out of one malloc'd block (PHP's emalloc, nginx and APR pools) looks like one object to TzD: an overflow from one part into the next is not seen unless the allocator states the parts (Apache 1.3's pool does, through a patch). For pools of C strings, the experimental `-ftzd-strpart` stops a pointer from reaching back into the string before its own; an overflow forward and pools of structures are still not seen. See test case 26 in [CVE shapes](#cve-shapes-nine-cvss-98-vulnerabilities).
 - **Stopping is the normal outcome.** An out-of-range access, a use of freed memory, a read of heap memory never written, a double free or a write by a function that is not a writer of the memory stops the program (exit status 134). There is no continuing and no fallback.
 - **It is slow.** About 20x the GCC build on pointer-heavy code (as of 2026-11-17).
 - **It uses a lot of memory.** The guest starts with 2 GB, and the kernel's bounds table takes 512 MB. Addresses are never reused, so a long run uses up the virtual address space and the table and stops (a reboot fixes it).
@@ -121,6 +122,12 @@ This is a research environment. Do not treat it as proven safe.
 - **Work in progress:** see `STATUS.md` for the design and the state. It changes often.
 
 ## Changelog
+
+### 2026-11-29
+
+- **String parts in internal pools** (`-ftzd-strpart`, experimental, off by default): a `char` pointer returned into a heap block right after a written NUL starts a part, and its bounds start there. It stops CVE shapes test case 26 (PHP-FPM, CVE-2019-11043): see [CVE shapes](#cve-shapes-nine-cvss-98-vulnerabilities).
+- **Real addresses only in kernel mode, fix**: an integer made a pointer inside a function-pointer thunk (a function taking a pointer, cast to a type that passes an integer there, as bash does for a marker) is no longer taken for a real address; bash builds again. The pointer reaches no bytes, so an access through it still stops the program.
+- **Tests**: `tests/managed` 197 of 199 pass (the two failures predate these changes); `tests/vulnpat/run.sh` and `tests/juliet/run.sh` take extra TzD flags in `TZD_EXTRA`.
 
 ### 2026-11-28
 

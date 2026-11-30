@@ -24,7 +24,7 @@ mkdir -p "$B"
 CWES="CWE121 CWE122 CWE124 CWE126 CWE127 CWE415 CWE416 CWE457 CWE476 CWE590 CWE761"
 
 # The support code (printLine and friends), once per compiler.
-"$R/bin/tzd" --host -O2 -w -c -I"$S/testcasesupport" -o "$B/io_tzd.o" "$S/testcasesupport/io.c"
+"$R/bin/tzd" --host -O2 ${TZD_EXTRA:-} -w -c -I"$S/testcasesupport" -o "$B/io_tzd.o" "$S/testcasesupport/io.c"
 "$G/xgcc" -B"$G/" -O2 -w -c -I"$S/testcasesupport" -o "$B/io_gcc.o" "$S/testcasesupport/io.c"
 
 LIST=$B/cases.txt; : >"$LIST"
@@ -39,10 +39,10 @@ one() {
   f=$1; n=$(basename "$f" .c); d=$B/bin; mkdir -p "$d"
   inc=(-I"$S/testcasesupport" -DINCLUDEMAIN -w)
   r_tb=build r_tg=build r_gb=build r_gg=build
-  if "$R/bin/tzd" --host -O2 "${inc[@]}" -DOMITGOOD -o "$d/$n.tb" "$f" "$B/io_tzd.o" -lm 2>/dev/null; then
+  if "$R/bin/tzd" --host -O2 ${TZD_EXTRA:-} "${inc[@]}" -DOMITGOOD -o "$d/$n.tb" "$f" "$B/io_tzd.o" -lm 2>/dev/null; then
     timeout 10 "$d/$n.tb" </dev/null >/dev/null 2>"$d/$n.tb.err"; r_tb=$?
   fi
-  if "$R/bin/tzd" --host -O2 "${inc[@]}" -DOMITBAD -o "$d/$n.tg" "$f" "$B/io_tzd.o" -lm 2>/dev/null; then
+  if "$R/bin/tzd" --host -O2 ${TZD_EXTRA:-} "${inc[@]}" -DOMITBAD -o "$d/$n.tg" "$f" "$B/io_tzd.o" -lm 2>/dev/null; then
     timeout 10 "$d/$n.tg" </dev/null >/dev/null 2>"$d/$n.tg.err"; r_tg=$?
   fi
   if "$G/xgcc" -B"$G/" -O0 "${inc[@]}" -DOMITGOOD -o "$d/$n.gb" "$f" "$B/io_gcc.o" -lm 2>/dev/null; then

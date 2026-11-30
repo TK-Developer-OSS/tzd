@@ -70,7 +70,7 @@ verdict() {
 
 fp() { case $1 in ran:*) echo ok ;; *) echo "FALSE-POSITIVE($1)" ;; esac; }
 
-TZD=("$R/bin/tzd" -O2 -w -I"$T")
+TZD=("$R/bin/tzd" -O2 -w -I"$T" ${TZD_EXTRA:-})   # TZD_EXTRA: more TzD flags (e.g. -ftzd-strpart)
 GCC=("$G/xgcc" -B"$G/" -w -I"$T")
 
 printf '%-34s %-15s %-14s %-14s %-9s %-9s %s\n' \

@@ -266,6 +266,20 @@ void tzd_hp_copy(void *dst, const void *src, tzd_size_t n)
 
 /* Whether P lies in a live heap block (1), a dead one (0), or outside the
    heap (-1).  */
+/* String parts (task #82, -ftzd-strpart): the new lower end of the bounds
+   of a char pointer returned from a function.  ADDR is the start of a part
+   when it lies inside the block past its start and the byte before it was
+   written and is NUL; otherwise the base stays.  */
+void *tzd_hp_part(const void *addr, const void *base, tzd_size_t size)
+{
+    unsigned long a = (unsigned long) addr, b = (unsigned long) base;
+    if (!hp_in(b) || a <= b || a - b >= size)
+        return (void *) base;
+    if ((hp_bits(a - 1) & 3) != 3 || ((const char *) addr)[-1] != 0)
+        return (void *) base;
+    return (void *) addr;
+}
+
 int tzd_hp_live(const void *p)
 {
     unsigned long a = (unsigned long) p;
