@@ -1,5 +1,7 @@
 # TzD documentation
 
+[日本語](jp/README.md)
+
 TzD is a C compiler front end on GCC 14.4 that gives every pointer its bounds and stops the program at the first access the rules do not allow. These pages describe what the compiler and its runtime do, rule by rule.
 
 ## Contents

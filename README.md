@@ -38,7 +38,7 @@ TzD is a C-compatible, GCC-based system programming language. It pays its respec
 
 - `.c` files compile as Managed C; `.d` files compile as TzD with the extensions. Both are ABI-compatible.
 - Compile: `bin/tzd hello.d -o hello` (or `.c`; both go through cc1tzd). Tests: `tests/run_libd.sh`.
-- **Documentation: [docs/](docs/README.md)**: [how TzD differs from GCC](docs/prologue.md), the reference (pointers and bounds, lifetime, conversions, compile-time differences, run-time stops, pragmas, kernel mode, limits) and the [annotations](docs/annotations/README.md), one page per pattern.
+- **Documentation: [docs/](docs/README.md)**: [how TzD differs from GCC](docs/prologue.md), the reference (pointers and bounds, lifetime, conversions, compile-time differences, run-time stops, pragmas, kernel mode, limits) and the [annotations](docs/annotations/README.md), one page per pattern. Japanese: [docs/jp/](docs/jp/README.md).
 - Full specification: [SPEC.md](SPEC.md) (v0.1-draft)
 - Status: research prototype. cc1tzd (a GCC 14.4 front end), libc2d, and TzD builds of Apache 1.3, bash, OpenSSH, coreutils and a Linux kernel run. See [STATUS.md](STATUS.md).
 - Build: the tree holds only TzD's own sources; GCC 14.4.0 is built separately (see STATUS.md).
