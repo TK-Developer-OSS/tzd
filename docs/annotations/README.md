@@ -35,9 +35,9 @@ Annotations **add** checks, with one exception: `reach=` lets named functions go
 
 | Pattern | Form | Page |
 |---|---|---|
-| Write group | `// @tzd group=G writer=N1,N2` before a variable | [group-writer.md](group-writer.md) |
-| Group names of functions | `// @tzd group=N1,N2` before a function | [function-names.md](function-names.md) |
-| Permission for one call | `onetime=M1,M2` in a group's annotation | [onetime.md](onetime.md) |
+| Write group | `// @tzd group=G writer=G1,G2` before a variable | [group-writer.md](group-writer.md) |
+| Group names of functions | `// @tzd group=G1,G2` before a function | [function-names.md](function-names.md) |
+| Permission for one call | `onetime=G3,G4` in a group's annotation | [onetime.md](onetime.md) |
 | Member reach | `// @tzd group=G reach=LIMIT` before a struct member | [member-reach.md](member-reach.md) |
 | Kernel memory | `// @tzd memory=NAME group=G` (kernel mode) | [kernel-memory.md](kernel-memory.md) |
 | Stated stop of the search | `// @tzd kept=TYPE.FIELD group=G` (kernel mode) | [kept.md](kept.md) |
@@ -102,7 +102,7 @@ Software that is compiled as it is cannot have comments added to its source. For
 |---|---|
 | `// @tzd variable=NAME group=G ...` | the annotation before variable `NAME` |
 | `// @tzd member=TYPE.FIELD group=G ... reach=LIMIT` | the annotation before member `FIELD` of `TYPE` |
-| `// @tzd function=F group=N1,N2` | the annotation before function `F` |
+| `// @tzd function=F group=G1,G2` | the annotation before function `F` |
 | `// @tzd memory=...`, `// @tzd kept=...`, `// @tzd unit=groups` | kernel mode; they have no in-place form |
 
 These apply where they stand, to no following declaration, so the placement rule does not apply to them. Their meaning is that of the in-place form.
@@ -115,16 +115,14 @@ The letters these pages use, the same on every page and in the compiler's messag
 
 | Letter | Stands for |
 |---|---|
-| `G` | the group the data belongs to (`group=G` before a variable or a member, or with `variable=`, `member=`, `memory=`, `kept=`) |
-| `N1`, `N2` | group names in a `writer=` list; the same names given to functions with `group=N1,N2` before a function |
-| `M1`, `M2` | group names in a `onetime=` list; given to functions the same way |
+| `G`, `G1`, `G2`, ... | a group name, wherever it stands. `G` alone is the group the data belongs to (`group=G` before a variable or a member, or with `variable=`, `member=`, `memory=`, `kept=`); `G1`, `G2` are the groups of functions in a `writer=` list; `G3`, `G4` those in a `onetime=` list. `group=G1,G2` before a function puts the function in those groups |
 | `F` | the identifier of a function (`function=F`) |
 | `NAME` | the identifier of a variable (`variable=NAME`), or what the runtime knows a memory as (`memory=NAME`) |
 | `TYPE`, `FIELD`, `FIRST..LAST` | a struct type and its members (`member=TYPE.FIELD`, `kept=TYPE.FIELD`, `reach=through:FIELD`, `fields=TYPE.FIRST..LAST`) |
 | `CACHE` | the name of a slab cache (`memory=slab:CACHE`) |
 | `LIMIT` | the limit of a reach (`reach=LIMIT`) |
 
-`G`, `N1` and `M1` differ only in where the name stands. A function given the name `G` of a data group is a writer of that group.
+Every one of them is a group name of the same kind; the digit only tells them apart in one line. A function given the name `G` of a data group is a writer of that group.
 
 - A name is letters, digits, `_` and `-`.
 - A name is unique in the whole program.

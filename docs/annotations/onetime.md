@@ -3,7 +3,7 @@
 [TzD documentation](../README.md) › [Annotations](README.md) › Permission for one call
 
 ```c
-// @tzd group=G writer=N1 onetime=M1,M2
+// @tzd group=G writer=G1 onetime=G3,G4
 ```
 
 ## Contents
@@ -31,11 +31,11 @@ General functions (`memcpy`, `strlen`, a formatting function, a function that fr
 
 ## Form
 
-`onetime=M1,M2,...` is a key of a group's annotation, next to `writer=`:
+`onetime=G3,G4,...` is a key of a group's annotation, next to `writer=`:
 
 ```
-// @tzd group=G writer=N1,... onetime=M1,...                     (before a variable)
-// @tzd group=G writer=N1,... onetime=M1,... reach=LIMIT         (before a member)
+// @tzd group=G writer=G1,... onetime=G3,...                     (before a variable)
+// @tzd group=G writer=G1,... onetime=G3,... reach=LIMIT         (before a member)
 // @tzd variable=NAME group=G writer=... onetime=...             (by name)
 // @tzd member=TYPE.FIELD group=G writer=... onetime=... reach=LIMIT  (by name)
 // @tzd memory=NAME group=G writer=... onetime=...               (kernel mode)

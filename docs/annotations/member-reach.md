@@ -4,7 +4,7 @@
 
 ```c
 struct ctx {
-    // @tzd group=G writer=N1,N2 reach=LIMIT
+    // @tzd group=G writer=G1,G2 reach=LIMIT
     T member;
     ...
 };
@@ -47,7 +47,7 @@ This is the one annotation that allows more than the default instead of less.
 ## Form
 
 ```
-// @tzd group=G [writer=N1,...] [onetime=M1,...] reach=LIMIT
+// @tzd group=G [writer=G1,...] [onetime=G3,...] reach=LIMIT
 ```
 
 directly before a member of a struct or union.
@@ -322,7 +322,7 @@ The runtime keeps the open members in a ledger: object, member, limit, group.
 
 | Message | Cause |
 |---|---|
-| `a @tzd annotation on a member is group=G writer=N1,N2 onetime=M1 reach=LIMIT` | malformed in-place form |
+| `a @tzd annotation on a member is group=G writer=G1,G2 onetime=G3 reach=LIMIT` | malformed in-place form |
 | `a @tzd member= annotation is member=TYPE.FIELD group=G ... reach=LIMIT; the member may be a path through unnamed types, and the root FUNCTION:VARIABLE` | malformed by-name form |
 | `reach= needs a named member` | an unnamed member |
 | `@tzd member=T.F: no member M on the way` | a path that does not exist |

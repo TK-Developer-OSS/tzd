@@ -116,7 +116,7 @@ reach の停止のメッセージは、同じアクセスの普通の境界外�
 | メッセージ | 原因 |
 |---|---|
 | `tzd: a group has different lists of names in different translation units` | グループの `writer=`・`onetime=` の名簿が、ユニットの間で食い違っている |
-| `tzd: the name N in a writer= or onetime= list is not unique: ...` | N が 2 つの関数の自身の名前である。または、グループ名であり、それを付けられていない関数の自身の名前でもある |
+| `tzd: the name G1 in a writer= or onetime= list is not unique: ...` | G1 が 2 つの関数の自身の名前である。または、グループ名であり、それを付けられていない関数の自身の名前でもある |
 | `tzd: this program checks bounds with Intel MPX (-ftzd-mpx), ...` | CPU か OS に MPX がない |
 
 ## 資源の不足による停止

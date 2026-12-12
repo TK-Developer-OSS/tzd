@@ -2,8 +2,8 @@
 """tzd-flow: which functions can a pointer to a member of a group reach?
 (task #124)
 
-  tzd-flow [--strict] [--why] [--all] [--group=G] [--with=G:writer=N1,N2]
-           [--with=G:onetime=N1,N2] [--from=G:F1,F2]
+  tzd-flow [--strict] [--why] [--all] [--group=G] [--with=G:writer=G1,G2]
+           [--with=G:onetime=G3,G4] [--from=G:F1,F2]
            PROGRAM|OBJECT|ARCHIVE ...
   tzd-flow --unsearched PROGRAM|OBJECT|ARCHIVE ...
 
@@ -1064,7 +1064,7 @@ def main(argv):
         for c in sorted(seen):
             print('%s %d' % (c, seen[c]))
         return 0
-    # --with=G:writer=N1,N2 / --with=G:onetime=N1: the list as it would be
+    # --with=G:writer=G1,G2 / --with=G:onetime=G3: the list as it would be
     # with these names added to the group.
     for e in extra:
         g, _, rest = e.partition(':')

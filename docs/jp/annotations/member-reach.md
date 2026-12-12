@@ -4,7 +4,7 @@
 
 ```c
 struct ctx {
-    // @tzd group=G writer=N1,N2 reach=LIMIT
+    // @tzd group=G writer=G1,G2 reach=LIMIT
     T member;
     ...
 };
@@ -47,7 +47,7 @@ TzD は、これを、明示しなければならない妥協として扱いま�
 ## 形
 
 ```
-// @tzd group=G [writer=N1,...] [onetime=M1,...] reach=LIMIT
+// @tzd group=G [writer=G1,...] [onetime=G3,...] reach=LIMIT
 ```
 
 構造体・共用体のメンバのすぐ前に書きます。
@@ -322,7 +322,7 @@ reach は、1 つの構造体の中の、1 つのメンバの性質です。開�
 
 | メッセージ | 原因 |
 |---|---|
-| `a @tzd annotation on a member is group=G writer=N1,N2 onetime=M1 reach=LIMIT` | その場に書く形が崩れている |
+| `a @tzd annotation on a member is group=G writer=G1,G2 onetime=G3 reach=LIMIT` | その場に書く形が崩れている |
 | `a @tzd member= annotation is member=TYPE.FIELD group=G ... reach=LIMIT; the member may be a path through unnamed types, and the root FUNCTION:VARIABLE` | 名前で書く形が崩れている |
 | `reach= needs a named member` | 名前のないメンバ |
 | `@tzd member=T.F: no member M on the way` | 存在しない道筋 |

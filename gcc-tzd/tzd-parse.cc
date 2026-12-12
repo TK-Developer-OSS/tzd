@@ -5232,7 +5232,7 @@ grant_set_stmt (tree target, location_t loc)
 /* ------------------------------------------------------------------ */
 /* Write groups (task #79, spec 5/6; user space first).
 
-   `// @tzd group=G writer=N1,N2` on a variable with static storage puts
+   `// @tzd group=G writer=G1,G2` on a variable with static storage puts
    it in section tzd_grp and lists it in section tzd_grpd (libc2d
    group.c).  A store whose address may lie in tzd_grp -- through a
    pointer, or into an extern variable -- tests the address against the
@@ -5523,7 +5523,7 @@ grp_mark_var (tree var, const char *group, const char *writers,
   vec_safe_push (grp_vars, var);
 }
 
-/* Section tzd_grps: "G:N1,N2;M1" (writers; onetime) for each group of
+/* Section tzd_grps: "G:G1,G2;G3" (writers; onetime) for each group of
    the unit, one copy per distinct text in the program (COMDAT).  The
    link (bin/tzd) and the start-up (libc2d reach.c: tzd_grp_check) refuse
    a program in which one group has two different lists (task #116).  */
@@ -7460,7 +7460,7 @@ parse_struct (bool is_union)
 				  "declares one member (task #79)");
 		      else
 			{
-			  /* `group=G [writer=N1,N2] [onetime=M1] reach=LIMIT`,
+			  /* `group=G [writer=G1,G2] [onetime=G3] reach=LIMIT`,
 			     in any order: the keys of a write group plus
 			     the reach.  */
 			  const char *g = NULL, *w = NULL, *o = NULL,
@@ -7481,8 +7481,8 @@ parse_struct (bool is_union)
 			    }
 			  if (bad || !g || !rc)
 			    error_at (man->loc, "a %<@tzd%> annotation on a "
-				      "member is %<group=G writer=N1,N2 "
-				      "onetime=M1 reach=LIMIT%> (task #116)");
+				      "member is %<group=G writer=G1,G2 "
+				      "onetime=G3 reach=LIMIT%> (task #116)");
 			  else if (!d.id)
 			    error_at (man->loc,
 				      "%<reach=%> needs a named member");
@@ -12908,12 +12908,12 @@ parse_declaration (bool file_scope)
       if (an && !an->used && first && ds.st != ST_TYPEDEF
 	  && TREE_CODE (type) == FUNCTION_TYPE)
 	{
-	  /* `// @tzd group=N1,N2` on a function: its group names
+	  /* `// @tzd group=G1,G2` on a function: its group names
 	     (task #120).  */
 	  an->used = true;
 	  if (an->n != 1 || strcmp (an->key[0], "group") != 0 || !an->val[0])
 	    error_at (an->loc, "a %<@tzd%> annotation on a function is "
-		      "%<group=N1,N2%>: the group names of the function "
+		      "%<group=G1,G2%>: the group names of the function "
 		      "(task #120)");
 	  else
 	    tzd_fn_tag_add (IDENTIFIER_POINTER (d.id), an->val[0], an->loc);

@@ -1,6 +1,6 @@
 /* libc2d: member reach at run time (task #116, #119, #120, #121).
 
-   A member annotated `// @tzd group=G writer=N1,N2 reach=LIMIT` keeps its
+   A member annotated `// @tzd group=G writer=G1,G2 reach=LIMIT` keeps its
    own bounds in every pointer.  When a function that holds the group
    forms the member's address, cc1tzd calls tzd_reach_open: the ledger
    then says that the member at that address may be passed, up to WIDE
@@ -29,7 +29,7 @@
    `tzd --reach-limit=N`).  Past the limit the program stops.
 
    Groups across translation units: every unit lists its groups in
-   section tzd_grps ("G:N1,N2;M1").  One group has one list of writers
+   section tzd_grps ("G:G1,G2;G3").  One group has one list of writers
    and one of onetime names in the whole program; tzd_grp_check stops
    the program at start-up otherwise (bin/tzd checks the same at link
    time).  */

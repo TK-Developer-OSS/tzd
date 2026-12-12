@@ -123,8 +123,8 @@ Every function compiled by `cc1tzd` records where its pointers come from and whe
 ```sh
 bin/tzd-flow PROGRAM                 # report
 bin/tzd-flow --why PROGRAM           # also print one way the pointer gets there
-bin/tzd-flow --with=G:writer=N1 PROGRAM      # the report as it would be with N1 added to the writers
-bin/tzd-flow --with=G:onetime=M1 PROGRAM     # ... with M1 added to onetime
+bin/tzd-flow --with=G:writer=G1 PROGRAM      # the report as it would be with G1 added to the writers
+bin/tzd-flow --with=G:onetime=G3 PROGRAM     # ... with G3 added to onetime
 bin/tzd-flow --group=G PROGRAM       # one group only
 bin/tzd-flow --all --strict vmlinux.o        # kernel: every group, fail on a place it cannot follow
 ```

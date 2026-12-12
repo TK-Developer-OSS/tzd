@@ -1,6 +1,6 @@
 /* libc2d: the names of groups and who holds a group (task #120, #121).
 
-   An annotation `// @tzd group=G writer=N1,N2 onetime=M1,M2` lists
+   An annotation `// @tzd group=G writer=G1,G2 onetime=G3,G4` lists
    names.  A name is not a function: it is a group name, unique in the
    program.  A function has names: its own function name, and the group
    names given to it (`// @tzd group=N` on the function).  Here a name

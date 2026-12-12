@@ -3,7 +3,7 @@
 [TzD documentation](../README.md) › [Annotations](README.md) › Kernel memory
 
 ```c
-// @tzd memory=NAME group=G writer=N1,N2 onetime=M1,M2
+// @tzd memory=NAME group=G writer=G1,G2 onetime=G3,G4
 ```
 
 Kernel mode only (`-ftzd-kernel`).
@@ -35,7 +35,7 @@ In a kernel the data that matters is not in global variables. It is in pages and
 ## Form
 
 ```
-// @tzd memory=NAME [fields=TYPE.FIRST..LAST] group=G [writer=N1,...] [onetime=M1,...]
+// @tzd memory=NAME [fields=TYPE.FIRST..LAST] group=G [writer=G1,...] [onetime=G3,...]
 ```
 
 It names its target, so it applies where it stands and to no following declaration. It is written in the header that holds the kernel's lists.
@@ -203,7 +203,7 @@ See [Permission for one call](onetime.md). An allocation made by a function that
 
 | Message | Cause |
 |---|---|
-| `a @tzd memory= annotation is memory=NAME group=G writer=N1,N2 onetime=M1, with fields=TYPE.FIRST..LAST for a part of each object` | malformed |
+| `a @tzd memory= annotation is memory=NAME group=G writer=G1,G2 onetime=G3, with fields=TYPE.FIRST..LAST for a part of each object` | malformed |
 | `@tzd memory= names memory of the kernel runtime: kernel mode only` | used in a user program |
 | `memory M belongs to group G: one memory, one group` | the same memory and fields with another group |
 | `... knows no complete struct or union with these members, both in the same struct` | `fields=` names a type or members the unit does not know, or ends in different structs |

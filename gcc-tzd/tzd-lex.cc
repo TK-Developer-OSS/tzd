@@ -297,7 +297,7 @@ tzd_member_reach (const char *type, const char *field)
    members that name the group alike.  The lists hold names, not
    functions: a function has its own function name and the group names
    given to it (tzd_fn_tags).  The first annotation of group G fixes the
-   lists: WRITERS and ONETIME ("N1,N2"), or NULL for none.  A later one
+   lists: WRITERS and ONETIME ("G1,G2"), or NULL for none.  A later one
    gives the same lists or leaves them out.  Sets *W and *O to the
    group's lists; false after an error.  */
 #define TZD_GROUP_MAX 256
@@ -423,7 +423,7 @@ tzd_group_find (const char *g, const char **writers, const char **onetime)
   return false;
 }
 
-/* Is NAME one of the names in LIST ("N1,N2", or NULL)?  */
+/* Is NAME one of the names in LIST ("G1,G2", or NULL)?  */
 bool
 tzd_name_in_list_p (const char *list, const char *name)
 {
@@ -451,8 +451,8 @@ tzd_name_listed_p (const char *name)
   return false;
 }
 
-/* Group names given to functions: `// @tzd group=N1,N2` right before a
-   function, or `// @tzd function=F group=N1,N2` anywhere before F is
+/* Group names given to functions: `// @tzd group=G1,G2` right before a
+   function, or `// @tzd function=F group=G1,G2` anywhere before F is
    defined (for sources compiled as they are).  A function with a group
    name N is what the name N stands for in a writer= or onetime= list,
    and a writer of group N itself.  */
@@ -485,7 +485,7 @@ tzd_fn_tag_add (const char *fn, const char *names, location_t loc)
   return true;
 }
 
-/* The group names given to function FN ("N1,N2"), or NULL.  */
+/* The group names given to function FN ("G1,G2"), or NULL.  */
 const char *
 tzd_fn_tags (const char *fn)
 {
@@ -505,7 +505,7 @@ tzd_given_name_p (const char *name)
   return false;
 }
 
-/* `// @tzd function=F group=N1,N2`.  */
+/* `// @tzd function=F group=G1,G2`.  */
 static void
 function_annot (tzd_annot *a)
 {
@@ -527,7 +527,7 @@ function_annot (tzd_annot *a)
   if (bad || !f || !g)
     {
       error_at (a->loc, "a %<@tzd function=%> annotation is %<function=F "
-		"group=N1,N2%> (task #120)");
+		"group=G1,G2%> (task #120)");
       return;
     }
   tzd_fn_tag_add (f, g, a->loc);
@@ -539,7 +539,7 @@ function_annot (tzd_annot *a)
    in one place, and the other units stay as they were compiled.  */
 bool tzd_groups_unit;
 
-/* `// @tzd memory=NAME group=G writer=N1,N2 onetime=M1` (kernel mode,
+/* `// @tzd memory=NAME group=G writer=G1,G2 onetime=G3` (kernel mode,
    task #140): the memory that the kernel runtime knows as NAME (kc2d:
    "pagecache", the pages that hold the contents of files) belongs to
    group G.  A store into it by a function that does not hold G stops
@@ -607,7 +607,7 @@ memory_annot (tzd_annot *a)
   if (bad || !m || !*m || !g || (f && !fields_spec_p (f)))
     {
       error_at (a->loc, "a %<@tzd memory=%> annotation is %<memory=NAME "
-		"group=G writer=N1,N2 onetime=M1%>, with %<fields=TYPE."
+		"group=G writer=G1,G2 onetime=G3%>, with %<fields=TYPE."
 		"FIRST..LAST%> for a part of each object (task #140, #142)");
       return;
     }
@@ -721,7 +721,7 @@ kept_annot (tzd_annot *a)
   tzd_kept_n++;
 }
 
-/* `// @tzd variable=NAME group=G writer=N1,N2 onetime=M1` (task #142):
+/* `// @tzd variable=NAME group=G writer=G1,G2 onetime=G3` (task #142):
    the annotation of a variable with static storage, written away from
    the variable's definition (for sources that are compiled as they
    are).  It applies to the definition at file scope of a variable
@@ -779,7 +779,7 @@ variable_annot (tzd_annot *a)
   if (bad || !v || !*v || !g)
     {
       error_at (a->loc, "a %<@tzd variable=%> annotation is %<variable=NAME "
-		"group=G writer=N1,N2 onetime=M1%> (task #142)");
+		"group=G writer=G1,G2 onetime=G3%> (task #142)");
       return;
     }
   if (!tzd_group_lists (g, w, o, a->loc, &w, &o))
@@ -803,7 +803,7 @@ variable_annot (tzd_annot *a)
   tzd_var_n++;
 }
 
-/* `// @tzd member=TYPE.FIELD group=G writer=N1,N2 reach=LIMIT`: the
+/* `// @tzd member=TYPE.FIELD group=G writer=G1,G2 reach=LIMIT`: the
    annotation of a member, written away from the member's declaration
    (for sources that are compiled as they are).  The keys and their
    meaning are those of the annotation right before the member.  The
@@ -844,7 +844,7 @@ member_annot (tzd_annot *a)
   if (bad || !g || !rc || !shape)
     {
       error_at (a->loc, "a %<@tzd member=%> annotation is %<member=TYPE."
-		"FIELD group=G writer=N1,N2 onetime=M1 reach=LIMIT%>; the "
+		"FIELD group=G writer=G1,G2 onetime=G3 reach=LIMIT%>; the "
 		"member may be a path through unnamed types, and the root "
 		"%<FUNCTION:VARIABLE%> (task #116)");
       return;
@@ -1246,7 +1246,7 @@ tzd_lex_next (cpp_reader *pfile, struct tzd_token *tok)
 		   || id == TZD_PRAGMA_MEMBER_REACH)
 	    error_at (t->src_loc, "%<#pragma tzd %s%> is gone: write the "
 		      "annotation %<// @tzd member=TYPE.FIELD group=G "
-		      "writer=N1,N2 reach=LIMIT%>",
+		      "writer=G1,G2 reach=LIMIT%>",
 		      id == TZD_PRAGMA_WHOLE_MEMBER ? "whole_member"
 						    : "member_reach");
 	  else if (id == TZD_PRAGMA_LAZY_POINTER

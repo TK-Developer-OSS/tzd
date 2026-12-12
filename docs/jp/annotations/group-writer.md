@@ -3,7 +3,7 @@
 [TzD ドキュメント](../README.md) › [アノテーション](README.md) › 書き込みグループ ・ [English](../../annotations/group-writer.md)
 
 ```c
-// @tzd group=G writer=N1,N2
+// @tzd group=G writer=G1,G2
 static T variable;
 ```
 
@@ -33,7 +33,7 @@ static T variable;
 ## 形
 
 ```
-// @tzd group=G [writer=N1,N2,...] [onetime=M1,M2,...]
+// @tzd group=G [writer=G1,G2,...] [onetime=G3,G4,...]
 ```
 
 静的な記憶域を持つ変数(グローバル変数、`static` の変数)の定義のすぐ前に書きます。
@@ -220,7 +220,7 @@ int main(void)
 | `F writes V of group G, but the group does not name it` | グループを持たない関数の中の、変数を名指しした書き込み |
 | `group G was declared with writer=... onetime=...` | ユニットの中の、2 つ目の、違う名簿 |
 | `variable V belongs to group G: one variable, one group` | 違うグループを書いた 2 つの `variable=` の行 |
-| `a @tzd variable= annotation is variable=NAME group=G writer=N1,N2 onetime=M1` | 形が崩れている |
+| `a @tzd variable= annotation is variable=NAME group=G writer=G1,G2 onetime=G3` | 形が崩れている |
 | `writer= and onetime= need group=` | `group=` のない名簿 |
 
 実行時の停止: [書き込みグループと reach の停止](../reference/stops.md#書き込みグループと-reach-の停止)。

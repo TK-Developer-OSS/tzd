@@ -3,7 +3,7 @@
 [TzD ドキュメント](../README.md) › [アノテーション](README.md) › 関数のグループ名 ・ [English](../../annotations/function-names.md)
 
 ```c
-// @tzd group=N1,N2
+// @tzd group=G1,G2
 static void function(...) { ... }
 ```
 
@@ -33,17 +33,17 @@ static void function(...) { ... }
 ## 形
 
 ```
-// @tzd group=N1[,N2,...]
+// @tzd group=G1[,G2,...]
 ```
 
 関数の**定義**のすぐ前に書きます。キーは `group` だけで、関数に付ける名前です。
 
-キー `group=` の意味は、どちらの場所でも同じです。その後ろにあるものが、書かれたグループに属します。変数の前では、変数が属するグループを書きます(名前 1 つ、`G`)。関数の前では、関数が属するグループを書きます(`N1,N2`)。それが、`writer=` や `onetime=` の名簿に書く名前です。
+キー `group=` の意味は、どちらの場所でも同じです。その後ろにあるものが、書かれたグループに属します。変数の前では、変数が属するグループを書きます(名前 1 つ、`G`)。関数の前では、関数が属するグループを書きます(`G1,G2`)。それが、`writer=` や `onetime=` の名簿に書く名前です。
 
 ## 名前とは
 
 - 名前は英字、数字、`_`、`-` です。`writer-01` は名前です。
-- 名簿の項目 `N` は、次のものを指します。`N` という名前を付けられた関数すべて。そして、自身の識別子が `N` である関数(そういう関数がプログラムにちょうど 1 つで、`N` が付けられた名前でもある、ということがない場合)。
+- 名簿の項目 `G1` は、次のものを指します。`G1` という名前を付けられた関数すべて。そして、自身の識別子が `G1` である関数(そういう関数がプログラムにちょうど 1 つで、`G1` が付けられた名前でもある、ということがない場合)。
 - 名前は id として管理します。実行時、関数は、付けられた id の集まりを持ちます。検査は、そのどれかがグループの名簿にあるかを尋ねます。名前の文字列を実行時に比較することはありません。
 
 ## 例: 複数の関数に 1 つのグループ名
@@ -92,7 +92,7 @@ static void fill(struct rec *r)
 ## 関数から離れた場所に書く
 
 ```c
-// @tzd function=F group=N1[,N2,...]
+// @tzd function=F group=G1[,G2,...]
 ```
 
 そのままコンパイルするソースのための形です。`F` が定義されるより前ならどこに置いてもよく、普通は `-include` で渡すヘッダに書きます。そのユニットの関数 `F` に名前を付けます。
@@ -195,9 +195,9 @@ tzd: the name load in a writer= or onetime= list is not unique: it is the name o
 
 | メッセージ | 原因 |
 |---|---|
-| `a @tzd annotation on a function is group=N1,N2: the group names of the function` | 関数の前に、ほかのキーがある |
-| `a @tzd function= annotation is function=F group=N1,N2` | 形が崩れている |
-| `N: group names (letters, digits, _, -) separated by ,` | 名前が正しくない |
-| `N is in a writer= or onetime= list and is an alias of function F, which is already defined: write // @tzd group=N before that function` | 定義のあとで宣言した別名 |
+| `a @tzd annotation on a function is group=G1,G2: the group names of the function` | 関数の前に、ほかのキーがある |
+| `a @tzd function= annotation is function=F group=G1,G2` | 形が崩れている |
+| `G1: group names (letters, digits, _, -) separated by ,` | 名前が正しくない |
+| `G1 is in a writer= or onetime= list and is an alias of function F, which is already defined: write // @tzd group=G1 before that function` | 定義のあとで宣言した別名 |
 | `too many functions with group names in one unit` | |
-| `the name N ... is not unique` | [一意性](#一意性) を参照 |
+| `the name G1 ... is not unique` | [一意性](#一意性) を参照 |

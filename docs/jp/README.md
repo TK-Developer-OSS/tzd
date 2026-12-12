@@ -44,9 +44,9 @@ TzD は研究用の試作です。安全性が証明されたものとして扱�
 | ページ | パターン |
 |---|---|
 | [アノテーション: 共通の決まり](annotations/README.md) | 書式、置く場所、名前、どのアノテーションにも共通のエラー |
-| [書き込みグループ](annotations/group-writer.md) | 変数またはメンバの前の `// @tzd group=G writer=N1,N2`: データはグループ `G` に属し、グループ `N1`、`N2` の関数が書いてよい |
-| [関数のグループ名](annotations/function-names.md) | 関数の前の `// @tzd group=N1,N2`: 関数はグループ `N1`、`N2` に属する。`writer=` や `onetime=` の名簿に書く名前 |
-| [1 回の呼び出しの許可](annotations/onetime.md) | `onetime=M1,M2`: グループ `M1`、`M2` の関数は、書き手のために働く汎用の関数 |
+| [書き込みグループ](annotations/group-writer.md) | 変数またはメンバの前の `// @tzd group=G writer=G1,G2`: データはグループ `G` に属し、グループ `G1`、`G2` の関数が書いてよい |
+| [関数のグループ名](annotations/function-names.md) | 関数の前の `// @tzd group=G1,G2`: 関数はグループ `G1`、`G2` に属する。`writer=` や `onetime=` の名簿に書く名前 |
+| [1 回の呼び出しの許可](annotations/onetime.md) | `onetime=G3,G4`: グループ `G3`、`G4` の関数は、書き手のために働く汎用の関数 |
 | [メンバの reach](annotations/member-reach.md) | 構造体のメンバの `reach=LIMIT`: メンバを越えて、明示した上限まで |
 | [カーネルのメモリ](annotations/kernel-memory.md) | `// @tzd memory=NAME group=G`(カーネルモード): ページキャッシュ、ページテーブル、スラブのオブジェクト |
 | [探索が止まる場所の明示](annotations/kept.md) | `// @tzd kept=TYPE.FIELD group=G`(カーネルモード、暫定) |

@@ -35,9 +35,9 @@ C のソースは、あるメモリに誰が書いてよいかを記録しませ
 
 | パターン | 形 | ページ |
 |---|---|---|
-| 書き込みグループ | 変数の前に `// @tzd group=G writer=N1,N2` | [group-writer.md](group-writer.md) |
-| 関数のグループ名 | 関数の前に `// @tzd group=N1,N2` | [function-names.md](function-names.md) |
-| 1 回の呼び出しの許可 | グループのアノテーションの中の `onetime=M1,M2` | [onetime.md](onetime.md) |
+| 書き込みグループ | 変数の前に `// @tzd group=G writer=G1,G2` | [group-writer.md](group-writer.md) |
+| 関数のグループ名 | 関数の前に `// @tzd group=G1,G2` | [function-names.md](function-names.md) |
+| 1 回の呼び出しの許可 | グループのアノテーションの中の `onetime=G3,G4` | [onetime.md](onetime.md) |
 | メンバの reach | 構造体のメンバの前に `// @tzd group=G reach=LIMIT` | [member-reach.md](member-reach.md) |
 | カーネルのメモリ | `// @tzd memory=NAME group=G`(カーネルモード) | [kernel-memory.md](kernel-memory.md) |
 | 探索が止まる場所の明示 | `// @tzd kept=TYPE.FIELD group=G`(カーネルモード) | [kept.md](kept.md) |
@@ -102,7 +102,7 @@ static int v[N];           /* エラー: アノテーションがどこにもか
 |---|---|
 | `// @tzd variable=NAME group=G ...` | 変数 `NAME` の前のアノテーション |
 | `// @tzd member=TYPE.FIELD group=G ... reach=LIMIT` | `TYPE` のメンバ `FIELD` の前のアノテーション |
-| `// @tzd function=F group=N1,N2` | 関数 `F` の前のアノテーション |
+| `// @tzd function=F group=G1,G2` | 関数 `F` の前のアノテーション |
 | `// @tzd memory=...`、`// @tzd kept=...`、`// @tzd unit=groups` | カーネルモード。その場に書く形はない |
 
 これらは、置かれた場所で効き、あとに続く宣言にはかかりません。置く場所の決まりは当てはまりません。意味は、その場に書く形と同じです。
@@ -115,16 +115,14 @@ static int v[N];           /* エラー: アノテーションがどこにもか
 
 | 文字 | 指すもの |
 |---|---|
-| `G` | データが属するグループ(変数やメンバの前の `group=G`。`variable=`、`member=`、`memory=`、`kept=` と並べる `group=G`) |
-| `N1`、`N2` | `writer=` の名簿に書くグループ名。関数の前の `group=N1,N2` で関数に付ける名前と同じもの |
-| `M1`、`M2` | `onetime=` の名簿に書くグループ名。関数への付け方は同じ |
+| `G`、`G1`、`G2`、… | グループ名。どこに書かれていても同じです。数字のない `G` は、データが属するグループ(変数やメンバの前の `group=G`。`variable=`、`member=`、`memory=`、`kept=` と並べる `group=G`)。`G1`、`G2` は `writer=` の名簿に書く関数のグループ、`G3`、`G4` は `onetime=` の名簿に書く関数のグループ。関数の前の `group=G1,G2` は、関数をそのグループに入れる |
 | `F` | 関数の識別子(`function=F`) |
 | `NAME` | 変数の識別子(`variable=NAME`)、または、ランタイムがそのメモリを何として知っているか(`memory=NAME`) |
 | `TYPE`、`FIELD`、`FIRST..LAST` | 構造体の型と、そのメンバ(`member=TYPE.FIELD`、`kept=TYPE.FIELD`、`reach=through:FIELD`、`fields=TYPE.FIRST..LAST`) |
 | `CACHE` | スラブキャッシュの名前(`memory=slab:CACHE`) |
 | `LIMIT` | reach の上限(`reach=LIMIT`) |
 
-`G`、`N1`、`M1` の違いは、名前が書かれる場所だけです。データのグループの名前 `G` を付けられた関数は、そのグループの書き手です。
+どれも同じ種類のグループ名で、数字は 1 行の中で区別するためだけのものです。データのグループの名前 `G` を付けられた関数は、そのグループの書き手です。
 
 - 名前は英字、数字、`_`、`-` です。
 - 名前はプログラム全体で一意です。

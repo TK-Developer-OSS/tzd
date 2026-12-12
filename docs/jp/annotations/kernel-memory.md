@@ -3,7 +3,7 @@
 [TzD ドキュメント](../README.md) › [アノテーション](README.md) › カーネルのメモリ ・ [English](../../annotations/kernel-memory.md)
 
 ```c
-// @tzd memory=NAME group=G writer=N1,N2 onetime=M1,M2
+// @tzd memory=NAME group=G writer=G1,G2 onetime=G3,G4
 ```
 
 カーネルモード(`-ftzd-kernel`)だけです。
@@ -35,7 +35,7 @@
 ## 形
 
 ```
-// @tzd memory=NAME [fields=TYPE.FIRST..LAST] group=G [writer=N1,...] [onetime=M1,...]
+// @tzd memory=NAME [fields=TYPE.FIRST..LAST] group=G [writer=G1,...] [onetime=G3,...]
 ```
 
 対象を名指しするので、置かれた場所で効き、あとに続く宣言にはかかりません。カーネルの名簿を持つヘッダに書きます。
@@ -203,7 +203,7 @@ onetime=kmem_cache_alloc_noprof,slab_alloc_node,__slab_alloc_node,new_slab,alloc
 
 | メッセージ | 原因 |
 |---|---|
-| `a @tzd memory= annotation is memory=NAME group=G writer=N1,N2 onetime=M1, with fields=TYPE.FIRST..LAST for a part of each object` | 形が崩れている |
+| `a @tzd memory= annotation is memory=NAME group=G writer=G1,G2 onetime=G3, with fields=TYPE.FIRST..LAST for a part of each object` | 形が崩れている |
 | `@tzd memory= names memory of the kernel runtime: kernel mode only` | ユーザープログラムで使った |
 | `memory M belongs to group G: one memory, one group` | 同じメモリと fields に、別のグループ |
 | `... knows no complete struct or union with these members, both in the same struct` | `fields=` が、ユニットの知らない型やメンバを名指ししている。または両端が別の構造体にある |

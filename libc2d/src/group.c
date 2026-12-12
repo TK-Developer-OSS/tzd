@@ -1,6 +1,6 @@
 /* libc2d: write groups (task #79, spec 5/6; user space first).
 
-   A static object declared with `// @tzd group=G writer=N1,N2` lives in
+   A static object declared with `// @tzd group=G writer=G1,G2` lives in
    section tzd_grp; cc1tzd lists it in section tzd_grpd as
    {address, group, size}.  Every store through a pointer whose address
    falls in tzd_grp calls tzd_grp_store with the record of the function

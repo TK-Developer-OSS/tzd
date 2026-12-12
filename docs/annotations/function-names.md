@@ -3,7 +3,7 @@
 [TzD documentation](../README.md) › [Annotations](README.md) › Group names of functions
 
 ```c
-// @tzd group=N1,N2
+// @tzd group=G1,G2
 static void function(...) { ... }
 ```
 
@@ -33,17 +33,17 @@ A `writer=` or `onetime=` list holds names. A function's identifier is one name 
 ## Form
 
 ```
-// @tzd group=N1[,N2,...]
+// @tzd group=G1[,G2,...]
 ```
 
 directly before a function **definition**. The only key is `group`: the names given to the function.
 
-The key `group=` means the same in both places: what follows it belongs to the groups named. Before a variable it names the group the variable is in (one name, `G`). Before a function it names the groups the function is in (`N1,N2`), and those are the names a `writer=` or `onetime=` list holds.
+The key `group=` means the same in both places: what follows it belongs to the groups named. Before a variable it names the group the variable is in (one name, `G`). Before a function it names the groups the function is in (`G1,G2`), and those are the names a `writer=` or `onetime=` list holds.
 
 ## What a name is
 
 - A name is letters, digits, `_` and `-`. `writer-01` is a name.
-- A list entry `N` means: every function that was given the name `N`, and the function whose own identifier is `N`, if there is exactly one such function in the program and `N` is not also a given name.
+- A list entry `G1` means: every function that was given the name `G1`, and the function whose own identifier is `G1`, if there is exactly one such function in the program and `G1` is not also a given name.
 - Names are managed as ids. At run time a function carries the set of ids it was given; a check asks whether one of them is in the group's list. The text of a name is never compared at run time.
 
 ## Example: a group name for several functions
@@ -92,7 +92,7 @@ A group whose name was given to no function and that has no list has no holders 
 ## Written away from the function
 
 ```c
-// @tzd function=F group=N1[,N2,...]
+// @tzd function=F group=G1[,G2,...]
 ```
 
 For sources that are compiled as they are. It stands anywhere before `F` is defined, typically in a header given with `-include`, and gives the names to function `F` of the unit.
@@ -195,9 +195,9 @@ Tests: `err_name_group_and_function`; link: `tests/run_groups_link.sh`.
 
 | Message | Cause |
 |---|---|
-| `a @tzd annotation on a function is group=N1,N2: the group names of the function` | another key before a function |
-| `a @tzd function= annotation is function=F group=N1,N2` | malformed |
-| `N: group names (letters, digits, _, -) separated by ,` | a bad name |
-| `N is in a writer= or onetime= list and is an alias of function F, which is already defined: write // @tzd group=N before that function` | an alias declared after the definition |
+| `a @tzd annotation on a function is group=G1,G2: the group names of the function` | another key before a function |
+| `a @tzd function= annotation is function=F group=G1,G2` | malformed |
+| `G1: group names (letters, digits, _, -) separated by ,` | a bad name |
+| `G1 is in a writer= or onetime= list and is an alias of function F, which is already defined: write // @tzd group=G1 before that function` | an alias declared after the definition |
 | `too many functions with group names in one unit` | |
-| `the name N ... is not unique` | see [Uniqueness](#uniqueness) |
+| `the name G1 ... is not unique` | see [Uniqueness](#uniqueness) |

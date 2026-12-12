@@ -116,7 +116,7 @@ Before `main` the runtime repeats the checks the driver made after linking. A pr
 | Message | Cause |
 |---|---|
 | `tzd: a group has different lists of names in different translation units` | units disagree about a group's `writer=` / `onetime=` lists |
-| `tzd: the name N in a writer= or onetime= list is not unique: ...` | N is the own name of two functions, or a group name and the own name of a function that was not given it |
+| `tzd: the name G1 in a writer= or onetime= list is not unique: ...` | G1 is the own name of two functions, or a group name and the own name of a function that was not given it |
 | `tzd: this program checks bounds with Intel MPX (-ftzd-mpx), ...` | the CPU or the OS has no MPX |
 
 ## Stops for lack of resources

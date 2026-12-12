@@ -3,7 +3,7 @@
 [TzD documentation](../README.md) › [Annotations](README.md) › Write group
 
 ```c
-// @tzd group=G writer=N1,N2
+// @tzd group=G writer=G1,G2
 static T variable;
 ```
 
@@ -33,7 +33,7 @@ A write group states who may write a piece of memory. Everyone else is stopped a
 ## Form
 
 ```
-// @tzd group=G [writer=N1,N2,...] [onetime=M1,M2,...]
+// @tzd group=G [writer=G1,G2,...] [onetime=G3,G4,...]
 ```
 
 directly before the definition of a variable with static storage (a global or a `static` variable).
@@ -220,7 +220,7 @@ In practice the lists are written once, in a header every unit includes.
 | `F writes V of group G, but the group does not name it` | a store that names the variable in a function that does not hold the group |
 | `group G was declared with writer=... onetime=...` | a second, different list in the unit |
 | `variable V belongs to group G: one variable, one group` | two `variable=` lines with different groups |
-| `a @tzd variable= annotation is variable=NAME group=G writer=N1,N2 onetime=M1` | malformed |
+| `a @tzd variable= annotation is variable=NAME group=G writer=G1,G2 onetime=G3` | malformed |
 | `writer= and onetime= need group=` | lists without `group=` |
 
 Run-time stops: [Stops of write groups and reach](../reference/stops.md#stops-of-write-groups-and-reach).

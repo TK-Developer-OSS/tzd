@@ -3,7 +3,7 @@
 [TzD ドキュメント](../README.md) › [アノテーション](README.md) › 1 回の呼び出しの許可 ・ [English](../../annotations/onetime.md)
 
 ```c
-// @tzd group=G writer=N1 onetime=M1,M2
+// @tzd group=G writer=G1 onetime=G3,G4
 ```
 
 ## 目次
@@ -31,11 +31,11 @@
 
 ## 形
 
-`onetime=M1,M2,...` は、グループのアノテーションのキーで、`writer=` の隣に書きます。
+`onetime=G3,G4,...` は、グループのアノテーションのキーで、`writer=` の隣に書きます。
 
 ```
-// @tzd group=G writer=N1,... onetime=M1,...                     (変数の前)
-// @tzd group=G writer=N1,... onetime=M1,... reach=LIMIT         (メンバの前)
+// @tzd group=G writer=G1,... onetime=G3,...                     (変数の前)
+// @tzd group=G writer=G1,... onetime=G3,... reach=LIMIT         (メンバの前)
 // @tzd variable=NAME group=G writer=... onetime=...             (名前で)
 // @tzd member=TYPE.FIELD group=G writer=... onetime=... reach=LIMIT  (名前で)
 // @tzd memory=NAME group=G writer=... onetime=...               (カーネルモード)
