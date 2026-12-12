@@ -44,12 +44,12 @@ An annotation is a comment, `// @tzd key=value ...`. One page per pattern; the v
 | Page | Pattern |
 |---|---|
 | [Annotations: common rules](annotations/README.md) | syntax, placement, names, the errors every annotation shares |
-| [Write group](annotations/group-writer.md) | `// @tzd group=G writer=N1,N2` on a variable: who may write it |
-| [Names of functions](annotations/function-names.md) | `// @tzd group=N` on a function: what a list names |
-| [Permission for one call](annotations/onetime.md) | `onetime=M1,M2`: general functions that work for a writer |
+| [Write group](annotations/group-writer.md) | `// @tzd group=G writer=N1,N2` on a variable or a member: the data is in group `G`; the functions of groups `N1`, `N2` may write it |
+| [Group names of functions](annotations/function-names.md) | `// @tzd group=N1,N2` on a function: the function is in groups `N1`, `N2`, the names a `writer=` or `onetime=` list holds |
+| [Permission for one call](annotations/onetime.md) | `onetime=M1,M2`: the functions of groups `M1`, `M2` are general functions that work for a writer |
 | [Member reach](annotations/member-reach.md) | `reach=LIMIT` on a struct member: going past a member, up to a stated limit |
 | [Kernel memory](annotations/kernel-memory.md) | `// @tzd memory=NAME group=G` (kernel mode): page cache, page tables, slab objects |
-| [Stated stops of the search](annotations/kept.md) | `// @tzd kept=TYPE.MEMBER group=G` (kernel mode, provisional) |
+| [Stated stops of the search](annotations/kept.md) | `// @tzd kept=TYPE.FIELD group=G` (kernel mode, provisional) |
 | [The unit of the lists](annotations/unit-groups.md) | `// @tzd unit=groups` (kernel mode) |
 
 ## Other documents

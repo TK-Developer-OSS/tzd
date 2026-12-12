@@ -36,11 +36,11 @@ Annotations **add** checks, with one exception: `reach=` lets named functions go
 | Pattern | Form | Page |
 |---|---|---|
 | Write group | `// @tzd group=G writer=N1,N2` before a variable | [group-writer.md](group-writer.md) |
-| Names of functions | `// @tzd group=N1,N2` before a function | [function-names.md](function-names.md) |
+| Group names of functions | `// @tzd group=N1,N2` before a function | [function-names.md](function-names.md) |
 | Permission for one call | `onetime=M1,M2` in a group's annotation | [onetime.md](onetime.md) |
 | Member reach | `// @tzd group=G reach=LIMIT` before a struct member | [member-reach.md](member-reach.md) |
 | Kernel memory | `// @tzd memory=NAME group=G` (kernel mode) | [kernel-memory.md](kernel-memory.md) |
-| Stated stop of the search | `// @tzd kept=TYPE.MEMBER group=G` (kernel mode) | [kept.md](kept.md) |
+| Stated stop of the search | `// @tzd kept=TYPE.FIELD group=G` (kernel mode) | [kept.md](kept.md) |
 | The unit of the lists | `// @tzd unit=groups` (kernel mode) | [unit-groups.md](unit-groups.md) |
 
 ## Syntax
@@ -109,11 +109,26 @@ These apply where they stand, to no following declaration, so the placement rule
 
 ## Names
 
-What `group=`, `writer=` and `onetime=` hold are **names**.
+What `group=`, `writer=` and `onetime=` hold are **names**: group names, all of one kind, in one name space.
+
+The letters these pages use, the same on every page and in the compiler's messages:
+
+| Letter | Stands for |
+|---|---|
+| `G` | the group the data belongs to (`group=G` before a variable or a member, or with `variable=`, `member=`, `memory=`, `kept=`) |
+| `N1`, `N2` | group names in a `writer=` list; the same names given to functions with `group=N1,N2` before a function |
+| `M1`, `M2` | group names in a `onetime=` list; given to functions the same way |
+| `F` | the identifier of a function (`function=F`) |
+| `NAME` | the identifier of a variable (`variable=NAME`), or what the runtime knows a memory as (`memory=NAME`) |
+| `TYPE`, `FIELD`, `FIRST..LAST` | a struct type and its members (`member=TYPE.FIELD`, `kept=TYPE.FIELD`, `reach=through:FIELD`, `fields=TYPE.FIRST..LAST`) |
+| `CACHE` | the name of a slab cache (`memory=slab:CACHE`) |
+| `LIMIT` | the limit of a reach (`reach=LIMIT`) |
+
+`G`, `N1` and `M1` differ only in where the name stands. A function given the name `G` of a data group is a writer of that group.
 
 - A name is letters, digits, `_` and `-`.
 - A name is unique in the whole program.
-- A function has its own name (its identifier). It can be given further names ([Names of functions](function-names.md)); a list then names every function that was given the name.
+- A function has its own name (its identifier). It can be given further names ([Group names of functions](function-names.md)); a list then names every function that was given the name.
 - A list never holds a file name or a path. Two functions with the same identifier cannot both be meant by one name: they are given distinct group names.
 - At run time nothing compares the text of a name. A name is an id; the text is used only in messages.
 

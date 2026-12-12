@@ -120,7 +120,7 @@ fields=TYPE.FIRST..LAST
 ## バリエーション: 1 つのメンバ
 
 ```
-fields=TYPE.MEMBER
+fields=TYPE.FIELD
 ```
 
 メンバ 1 つです。
@@ -208,7 +208,7 @@ onetime=kmem_cache_alloc_noprof,slab_alloc_node,__slab_alloc_node,new_slab,alloc
 | `memory M belongs to group G: one memory, one group` | 同じメモリと fields に、別のグループ |
 | `... knows no complete struct or union with these members, both in the same struct` | `fields=` が、ユニットの知らない型やメンバを名指ししている。または両端が別の構造体にある |
 | `too many @tzd memory= annotations` | |
-| (起動時)キャッシュの名前を挙げた停止 | `slab:NAME` が、存在しないキャッシュを名指ししている |
+| (起動時)キャッシュの名前を挙げた停止 | `slab:CACHE` が、存在しないキャッシュを名指ししている |
 | (実行時)`[kc2d] write to memory of group G (...) at ADDRESS by F, which is not named by group G` | グループを持たない関数による書き込み |
 
 ## グループの足し方

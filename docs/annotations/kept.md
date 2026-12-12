@@ -3,7 +3,7 @@
 [TzD documentation](../README.md) › [Annotations](README.md) › Stated stops of the search
 
 ```c
-// @tzd kept=TYPE.MEMBER group=G
+// @tzd kept=TYPE.FIELD group=G
 ```
 
 Kernel mode only (`-ftzd-kernel`). **Provisional**: the form of this annotation is under review and may change.
@@ -30,12 +30,12 @@ A place where the search loses a pointer to a group's memory is not left as a si
 ## Form
 
 ```
-// @tzd kept=TYPE.MEMBER group=G
+// @tzd kept=TYPE.FIELD group=G
 ```
 
 | Key | Value |
 |---|---|
-| `kept` | struct `TYPE` and its member `MEMBER`: one type name, one member name |
+| `kept` | struct `TYPE` and its member `FIELD`: one type name, one member name |
 | `group` | the group whose memory the kept pointer points to (one name) |
 
 It names its target and applies where it stands. It is written in the header that holds the kernel's lists, after the annotation that declares group `G`.
@@ -44,7 +44,7 @@ It names its target and applies where it stands. It is written in the header tha
 
 It does:
 
-- tell the search that losing the pointer at `TYPE.MEMBER` is known, so the build passes,
+- tell the search that losing the pointer at `TYPE.FIELD` is known, so the build passes,
 - appear in the search's report as a stated stop, so the stops can be listed and reviewed.
 
 It does **not**:
@@ -96,7 +96,7 @@ The same line twice is allowed and has no further effect.
 ## Constraints
 
 - Kernel mode only.
-- `kept=` takes `TYPE.MEMBER` exactly: no range (`..`), no path through further members.
+- `kept=` takes `TYPE.FIELD` exactly: no range (`..`), no path through further members.
 - The member must be a pointer with no type (`void *`). A typed member needs no statement, because the search follows it; stating one is an error when the unit of the lists is compiled.
 - Group `G` must be declared in the unit before the line.
 - One group per line.
@@ -106,7 +106,7 @@ The same line twice is allowed and has no further effect.
 
 | Message | Cause |
 |---|---|
-| `a @tzd kept= annotation is kept=TYPE.MEMBER group=G` | malformed: a range, a path, several groups |
+| `a @tzd kept= annotation is kept=TYPE.FIELD group=G` | malformed: a range, a path, several groups |
 | `@tzd kept=: kernel mode only` | used in a user program |
 | `kept=T.M: no group G in this unit` | the group is not declared before the line |
 | `too many @tzd kept= annotations` | |

@@ -65,7 +65,7 @@ The kernel's important data is put under [write groups](../annotations/group-wri
 | memory the runtime knows by kind: page-cache pages, page-table pages | `memory=pagecache`, `memory=pagetable` | [Kernel memory](../annotations/kernel-memory.md) |
 | objects of a slab cache, or a range of members in each object | `memory=slab:CACHE fields=TYPE.FIRST..LAST` | [Kernel memory](../annotations/kernel-memory.md#slab-objects) |
 | a global variable | `variable=NAME group=G` | [Write group](../annotations/group-writer.md#written-away-from-the-variable) |
-| a member that keeps an untyped pointer to grouped memory | `kept=TYPE.MEMBER group=G` | [Stated stops of the search](../annotations/kept.md) |
+| a member that keeps an untyped pointer to grouped memory | `kept=TYPE.FIELD group=G` | [Stated stops of the search](../annotations/kept.md) |
 
 The check at run time: before a store through a pointer, the compiled code asks the runtime whether the destination belongs to a group. If it does and the running function does not hold the group, the kernel stops:
 
@@ -98,7 +98,7 @@ The kernel build ends with `bin/tzd-flow --strict --all` over the whole kernel. 
 Early in boot the kernel runtime joins the tables and stops the kernel when:
 
 - a listed name is not unique (the own name of two functions),
-- a `memory=slab:NAME` line names a cache that does not exist. Caches made later by initcalls are looked up again at the end of each initcall level; one that is still missing after the device level stops the kernel. Until its level ends, such a late cache is not yet checked.
+- a `memory=slab:CACHE` line names a cache that does not exist. Caches made later by initcalls are looked up again at the end of each initcall level; one that is still missing after the device level stops the kernel. Until its level ends, such a late cache is not yet checked.
 
 ## Differences from user mode
 

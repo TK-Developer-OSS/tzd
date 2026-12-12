@@ -18,7 +18,7 @@ struct ctx {
 - [例](#例)
 - [上限の種類](#上限の種類)
 - [バリエーション: reach=end](#バリエーション-reachend)
-- [バリエーション: reach=through:MEMBER](#バリエーション-reachthroughmember)
+- [バリエーション: reach=through:FIELD](#バリエーション-reachthroughfield)
 - [バリエーション: reach=bytes:N](#バリエーション-reachbytesn)
 - [バリエーション: reach=alloc](#バリエーション-reachalloc)
 - [外側のオブジェクトへ戻る](#外側のオブジェクトへ戻る)
@@ -56,7 +56,7 @@ TzD は、これを、明示しなければならない妥協として扱いま�
 |---|---|
 | `group` | そのグループを持つ関数が reach を使える(必須) |
 | `writer`、`onetime` | グループの名簿。同じグループの別のアノテーションが書いていれば省く |
-| `reach` | 上限: `end`、`through:MEMBER`、`bytes:N`、`alloc` |
+| `reach` | 上限: `end`、`through:FIELD`、`bytes:N`、`alloc` |
 
 ## 決まり
 
@@ -115,7 +115,7 @@ tzd: access past a member with a declared reach by main, which is not named by g
 | `reach=` | 番地が届く範囲 | よくある使い方 |
 |---|---|---|
 | `end` | メンバが入っている、その 1 つの構造体・共用体の末尾まで | 基底の構造体が先頭。末尾までクリア |
-| `through:MEMBER` | 同じ構造体の、あとのメンバ `MEMBER` の末尾まで | 隣り合うメンバの並びを 1 つのバッファとして使う |
+| `through:FIELD` | 同じ構造体の、あとのメンバ `FIELD` の末尾まで | 隣り合うメンバの並びを 1 つのバッファとして使う |
 | `bytes:N` | メンバの先頭から N バイト | 決まった、分かっている重なり |
 | `alloc` | 構造体に届いたときのメモリの末尾まで | 宣言より大きく割り当てる末尾の配列 |
 
@@ -143,7 +143,7 @@ union {
 
 構造体の末尾を越えると、グループを持つ関数でも止まります(`trap_annot_whole_member_end`)。
 
-## バリエーション: reach=through:MEMBER
+## バリエーション: reach=through:FIELD
 
 ```c
 struct ctx {
@@ -160,7 +160,7 @@ static void ctx_begin(struct ctx *c)
 }
 ```
 
-reach は `hash` の末尾で終わります。`after` には届きません(`trap_reach_through_end`)。`MEMBER` は、同じ構造体の、あとのメンバでなければなりません。
+reach は `hash` の末尾で終わります。`after` には届きません(`trap_reach_through_end`)。`FIELD` は、同じ構造体の、あとのメンバでなければなりません。
 
 ## バリエーション: reach=bytes:N
 

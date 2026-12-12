@@ -123,8 +123,8 @@ GCC 自身のオプションはすべて通ります。検査を外すオプシ�
 ```sh
 bin/tzd-flow PROGRAM                 # 報告
 bin/tzd-flow --why PROGRAM           # ポインタがそこへ届く道筋も 1 つ表示
-bin/tzd-flow --with=G:writer=NAME PROGRAM    # NAME を足した場合の報告
-bin/tzd-flow --with=G:onetime=NAME PROGRAM
+bin/tzd-flow --with=G:writer=N1 PROGRAM      # 書き手に N1 を足した場合の報告
+bin/tzd-flow --with=G:onetime=M1 PROGRAM     # onetime に M1 を足した場合
 bin/tzd-flow --group=G PROGRAM       # 1 つのグループだけ
 bin/tzd-flow --all --strict vmlinux.o        # カーネル: 全グループ。追えない場所があれば失敗
 ```

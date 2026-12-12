@@ -41,8 +41,8 @@ directly before the definition of a variable with static storage (a global or a 
 | Key | Value |
 |---|---|
 | `group` | the name of the group the variable belongs to (one name) |
-| `writer` | names of the functions that may write the group's memory, at any time |
-| `onetime` | names of functions that may write it only while working for a holder ([Permission for one call](onetime.md)) |
+| `writer` | group names: the functions of these groups may write the group's memory, at any time |
+| `onetime` | group names: the functions of these groups may write it only while working for a holder ([Permission for one call](onetime.md)) |
 
 Names: see [common rules](README.md#names).
 
@@ -117,7 +117,7 @@ Repeating the same lists is allowed. Giving different lists is a compile error (
 static const char *banner = "v1";
 ```
 
-A group with no `writer=` list has no writers, unless its name is given to functions ([Names of functions](function-names.md#a-function-given-the-groups-own-name)). The variable keeps its initial value for the life of the program; any store stops (`write to memory of group frozen by set, which is not named by group frozen (frozen:)`).
+A group with no `writer=` list has no writers, unless its name is given to functions ([Group names of functions](function-names.md#a-function-given-the-groups-own-name)). The variable keeps its initial value for the life of the program; any store stops (`write to memory of group frozen by set, which is not named by group frozen (frozen:)`).
 
 ## Variation: with onetime
 

@@ -18,7 +18,7 @@ struct ctx {
 - [Example](#example)
 - [The limits](#the-limits)
 - [Variation: reach=end](#variation-reachend)
-- [Variation: reach=through:MEMBER](#variation-reachthroughmember)
+- [Variation: reach=through:FIELD](#variation-reachthroughfield)
 - [Variation: reach=bytes:N](#variation-reachbytesn)
 - [Variation: reach=alloc](#variation-reachalloc)
 - [Going back to the enclosing object](#going-back-to-the-enclosing-object)
@@ -56,7 +56,7 @@ directly before a member of a struct or union.
 |---|---|
 | `group` | the group whose holders may use the reach (required) |
 | `writer`, `onetime` | the group's lists; left out when another annotation of the group gives them |
-| `reach` | the limit: `end`, `through:MEMBER`, `bytes:N` or `alloc` |
+| `reach` | the limit: `end`, `through:FIELD`, `bytes:N` or `alloc` |
 
 ## The rule
 
@@ -115,7 +115,7 @@ Tests: `ok_base_member_named`, `trap_reach_not_writer`, `trap_reach_receiver_not
 | `reach=` | The address may reach | Typical use |
 |---|---|---|
 | `end` | to the end of the one struct or union the member is in | base struct first; clear to the end |
-| `through:MEMBER` | to the end of a later member `MEMBER` of the same struct | a run of adjacent members used as one buffer |
+| `through:FIELD` | to the end of a later member `FIELD` of the same struct | a run of adjacent members used as one buffer |
 | `bytes:N` | N bytes from the start of the member | a fixed, known overlap |
 | `alloc` | to the end of the memory the struct was reached with | tail arrays allocated larger than declared |
 
@@ -143,7 +143,7 @@ union {
 
 Past the end of the struct it stops, also for a holder (`trap_annot_whole_member_end`).
 
-## Variation: reach=through:MEMBER
+## Variation: reach=through:FIELD
 
 ```c
 struct ctx {
@@ -160,7 +160,7 @@ static void ctx_begin(struct ctx *c)
 }
 ```
 
-The reach ends at the end of `hash`. `after` is not reachable (`trap_reach_through_end`). `MEMBER` must be a later member of the same struct.
+The reach ends at the end of `hash`. `after` is not reachable (`trap_reach_through_end`). `FIELD` must be a later member of the same struct.
 
 ## Variation: reach=bytes:N
 

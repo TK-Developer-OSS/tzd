@@ -1,6 +1,6 @@
-# Annotation: names of functions
+# Annotation: group names of functions
 
-[TzD documentation](../README.md) › [Annotations](README.md) › Names of functions
+[TzD documentation](../README.md) › [Annotations](README.md) › Group names of functions
 
 ```c
 // @tzd group=N1,N2
@@ -38,7 +38,7 @@ A `writer=` or `onetime=` list holds names. A function's identifier is one name 
 
 directly before a function **definition**. The only key is `group`: the names given to the function.
 
-The same key, `group=`, before a variable names the variable's group. Before a function it names the function. The position decides.
+The key `group=` means the same in both places: what follows it belongs to the groups named. Before a variable it names the group the variable is in (one name, `G`). Before a function it names the groups the function is in (`N1,N2`), and those are the names a `writer=` or `onetime=` list holds.
 
 ## What a name is
 

@@ -120,7 +120,7 @@ The range is turned into byte offsets when the unit of the lists is compiled, wi
 ## Variation: one member
 
 ```
-fields=TYPE.MEMBER
+fields=TYPE.FIELD
 ```
 
 A single member:
@@ -208,7 +208,7 @@ See [Permission for one call](onetime.md). An allocation made by a function that
 | `memory M belongs to group G: one memory, one group` | the same memory and fields with another group |
 | `... knows no complete struct or union with these members, both in the same struct` | `fields=` names a type or members the unit does not know, or ends in different structs |
 | `too many @tzd memory= annotations` | |
-| (boot) a stop naming the cache | `slab:NAME` names no existing cache |
+| (boot) a stop naming the cache | `slab:CACHE` names no existing cache |
 | (run time) `[kc2d] write to memory of group G (...) at ADDRESS by F, which is not named by group G` | a store by a function that does not hold the group |
 
 ## How a group is added

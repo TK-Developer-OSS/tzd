@@ -143,7 +143,7 @@ Kernel panic - not syncing: ...
 [kc2d] access 0x0000000000000010 n 0x0000000000000008 object 0x0000000000000000 size 0x0000000000000000
 ```
 
-At boot the kernel runtime also stops when a `memory=slab:NAME` annotation names a cache that does not exist once the initcalls have run, and when a listed name is not unique. See [Kernel mode](kernel-mode.md).
+At boot the kernel runtime also stops when a `memory=slab:CACHE` annotation names a cache that does not exist once the initcalls have run, and when a listed name is not unique. See [Kernel mode](kernel-mode.md).
 
 ## What does not happen
 

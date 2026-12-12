@@ -41,8 +41,8 @@ static T variable;
 | キー | 値 |
 |---|---|
 | `group` | 変数が属するグループの名前(1 つ) |
-| `writer` | グループのメモリにいつでも書いてよい関数の名前 |
-| `onetime` | グループを持つ関数のために働いている間だけ書いてよい関数の名前([1 回の呼び出しの許可](onetime.md)) |
+| `writer` | グループ名。そのグループの関数は、グループのメモリにいつでも書いてよい |
+| `onetime` | グループ名。そのグループの関数は、グループを持つ関数のために働いている間だけ書いてよい([1 回の呼び出しの許可](onetime.md)) |
 
 名前については [共通の決まり](README.md#名前) を参照。
 
@@ -117,7 +117,7 @@ int main(void) { load(); b = 2; return a + b; } /* エラー: main が b に書�
 static const char *banner = "v1";
 ```
 
-`writer=` の名簿のないグループには、書き手がいません。ただし、その名前を関数に付けた場合は別です([関数の名前](function-names.md#グループ自身の名前をもらった関数))。変数は、プログラムが動いている間、初期値のままです。どの書き込みも止まります(`write to memory of group frozen by set, which is not named by group frozen (frozen:)`)。
+`writer=` の名簿のないグループには、書き手がいません。ただし、その名前を関数に付けた場合は別です([関数のグループ名](function-names.md#グループ自身の名前をもらった関数))。変数は、プログラムが動いている間、初期値のままです。どの書き込みも止まります(`write to memory of group frozen by set, which is not named by group frozen (frozen:)`)。
 
 ## バリエーション: onetime と一緒に
 
