@@ -7,21 +7,25 @@
 # --host -static; the other commands are busybox built with TzD
 # (tests/userland/build_busybox.sh): every program in the guest is TzD's.  The automatic check waits for init's banner, types a
 # few commands on the serial console and checks their output.
-# Env: KERNEL=<bzImage> (default: the TzD kernel), MEM=<MiB> (1024).
+# Env: KERNEL=<bzImage> (default: the TzD kernel), MEM=<MiB> (1024),
+# LIBC=libd: every program built against libd (task #83: no glibc).
 set -e
 T=$(cd "$(dirname "$0")" && pwd); R=$T/../..
 W=$R/work/linux; O=$W/userland
+MODE=--host; BB=$R/work/busybox/build/busybox
+if [ "${LIBC:-}" = libd ]; then
+  MODE=--libd; O=$W/userland-libd; BB=$R/work/busybox/build-libd/busybox
+fi
 K=${KERNEL:-$W/build-tzdk/arch/x86/boot/bzImage}
 [ -f "$K" ] || { echo "no kernel: run tests/kernel/build_tzd.sh"; exit 1; }
 mkdir -p "$O"
 for f in init sh oob; do
-  "$R/bin/tzd" --host -O2 -static -o "$O/$f" "$T/$f.c" 2>"$O/$f.log" ||
+  "$R/bin/tzd" $MODE -O2 -static -o "$O/$f" "$T/$f.c" 2>"$O/$f.log" ||
     { cat "$O/$f.log"; exit 1; }
 done
 I=$O/initramfs; rm -rf "$I"; mkdir -p "$I/bin" "$I/dev" "$I/proc" "$I/sys" "$I/tmp"
 cp "$O/init" "$I/init"; cp "$O/sh" "$I/bin/sh"; cp "$O/oob" "$I/bin/oob"
 # The other commands: busybox built with TzD (build_busybox.sh).
-BB=$R/work/busybox/build/busybox
 [ -x "$BB" ] || bash "$T/build_busybox.sh" >/dev/null || { echo "busybox build failed"; exit 1; }
 cp "$BB" "$I/bin/busybox"
 for a in $("$BB" --list); do
@@ -65,7 +69,7 @@ check "init"        "TZD-INIT: init (TzD) started"
 check "prompt"      "tzd# "
 # The console echoes what is typed: output may share a line with the
 # prompt or the echo, so the checks match anywhere in a line.
-check "echo"        "^TZD-SH-ECHO hello"
+check "echo"        "\(^\|tzd# \)TZD-SH-ECHO hello"
 check "uname"       "^Linux"
 check "cd/pwd"      "\(^\|tzd# \)/proc\$"
 check "pipe"        "\(^\|tzd# \)1\$"
@@ -77,5 +81,8 @@ check "oob dump"    "where  : 4 bytes past the end of the object"
 check "oob heap"    "oob.c:30: tzd: out-of-bounds pointer access"
 check "after oob"   "^TZD-SH-AFTER-OOB"
 check "exit"        "TZD-POWEROFF"
-if grep -aq "\[kc2d\]" "$L"; then echo "FAIL trap:"; grep -a "\[kc2d\]" "$L" | head -5; fail=1; fi
+# kc2d's pool statistics ("[kc2d] pool", "direct:", "by process" and
+# their indented detail lines) are not traps.
+K2=$(grep -a "\[kc2d\]" "$L" | grep -av "\[kc2d\] \(pool \|direct: \|by process\|  \)" || true)
+if [ -n "$K2" ]; then echo "FAIL trap:"; echo "$K2" | head -5; fail=1; fi
 [ $fail = 0 ] && echo "userland: all ok" || { echo "userland: FAILED (log: $L)"; exit 1; }

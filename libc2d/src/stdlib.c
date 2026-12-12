@@ -1,5 +1,6 @@
 #include <d/stdlib.h>
 #include "sys.h"
+#include "hold.h"
 #include <d/shadow.h>
 
 #define PAGE 4096UL
@@ -123,6 +124,14 @@ static struct sl_arena {
 #define HP_SPAN (1UL << 43)
 unsigned long tzd_hp_lo, tzd_hp_span;
 unsigned char *tzd_hp_map;                  /* 2 bits per granule */
+
+static void hp_init(void);
+/* Start-up: reserve the heap's address space now, before the program can
+   install a system call filter (sys.c, task #62).  */
+void tzd_hp_start(void)
+{
+    hp_init();
+}
 
 static void hp_init(void)
 {
@@ -316,7 +325,7 @@ static void sl_flush(struct sl_arena *a)
     unsigned long len = (a->pend_hi - a->pend_lo) * a->run_bytes;
     if (!len)
         return;
-    if (tzd_sys_mmap_at(at, len, 0, 0x4010 /* FIXED|NORESERVE */) != at)
+    if (tzd_sys_retire(at, len) != 0)
         tzd_trap("libc2d: cannot retire malloc runs\n");
     tzd_sh_release(at, len);
     a->pend_lo = a->pend_hi = 0;
@@ -418,7 +427,7 @@ static void *big_alloc(tzd_size_t len)
 
 static void big_free(void *m, tzd_size_t len)
 {
-    if (tzd_sys_mmap_at(m, len, 0, 0x4010 /* FIXED|NORESERVE */) != m)
+    if (tzd_sys_retire(m, len) != 0)
         tzd_trap("libc2d: cannot retire a large block\n");
     tzd_sh_release(m, len);
 }
@@ -435,18 +444,15 @@ static int sl_class(tzd_size_t n)
    hold against an attacker too).  Without it two threads in malloc at
    the same moment could be handed the same slot -- one address, two
    owners, which is exactly what never reusing an address rules out.  A
-   spin lock: no thread library is assumed.  malloc or free called again
-   from a signal handler while the lock is held does not return (malloc
-   is not async-signal-safe); it never returns a shared slot.  */
-static volatile int al_lock;
+   spin lock: no thread library is assumed.  No signal handler of the
+   program starts on a thread that has the lock (hold.c, task #130).  */
 static void al_enter(void)
 {
-    while (__atomic_exchange_n(&al_lock, 1, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+    tzd_lk_take(TZD_LK_HEAP);
 }
 static void al_leave(void)
 {
-    __atomic_store_n(&al_lock, 0, __ATOMIC_RELEASE);
+    tzd_lk_drop(TZD_LK_HEAP);
 }
 
 tzd_ptr tzd_malloc(tzd_size_t n)
@@ -492,12 +498,24 @@ tzd_ptr tzd_calloc(tzd_size_t n, tzd_size_t sz)
    host (strdup, getpwnam, ...) reaches Managed C as a "foreign" pointer:
    base == addr, size == PTRDIFF_MAX.  It goes back to the host allocator.
    Weak, so a libd-only program (no host libc) links without them.  */
+#ifndef TZD_LIBD
 extern void free(void *) __attribute__((weak));
 extern void *realloc(void *, tzd_size_t) __attribute__((weak));
 /* glibc: the usable size of a host block, so it can be wiped like ours
    before it goes back (TK 2026-11-06).  Without it the block is kept
    (never freed) rather than released unwiped (task #32).  */
 extern tzd_size_t malloc_usable_size(void *) __attribute__((weak));
+#else
+/* libd (task #83): there is no host libc, so no foreign block; `free` and
+   `realloc` are libd's own (Managed C ABI) and must not be taken for the
+   host's.  */
+static void (*const host_free)(void *) = 0;
+static void *(*const host_realloc)(void *, tzd_size_t) = 0;
+static tzd_size_t (*const host_usable_size)(void *) = 0;
+#define free host_free
+#define realloc host_realloc
+#define malloc_usable_size host_usable_size
+#endif
 #define D_FOREIGN_SIZE ((tzd_size_t) (~(tzd_size_t) 0 >> 1))
 
 static int foreign_p(tzd_ptr p)
@@ -646,27 +664,59 @@ void tzd_abort(void)
 
 /* strdup/strndup through our allocator, so free() knows the block (a
    host strdup's block would be foreign to it).  */
+/* They read their string as themselves (onetime=strdup; task #121).  */
+TZD_NM(tzd_strdup, strdup);
+TZD_NM(tzd_strndup, strndup);
+void tzd_copy_bytes(void *dst, const void *src, tzd_size_t n);
+
 tzd_ptr tzd_strdup(tzd_ptr s)
 {
-    tzd_size_t n = tzd_strlen(s) + 1;
+    TZD_WHO(me, tzd_strdup, strdup);
+    tzd_size_t n = tzd_str_len_who(s, &me) + 1;
     tzd_ptr q = tzd_malloc(n);
     if (q.base)
-        tzd_memcpy(q, s, n);
+        tzd_copy_bytes(q.addr, s.addr, n);
     return q;
 }
 
 tzd_ptr tzd_strndup(tzd_ptr s, tzd_size_t max)
 {
+    TZD_WHO(me, tzd_strndup, strndup);
     tzd_size_t n = 0;
     tzd_ptr q;
-    while (n < max && tzd_ptr_load8(tzd_ptr_add(s, (long) n)))
-        n++;
+    for (; n < max; n++) {
+        tzd_ptr p = tzd_ptr_add(s, (long) n);
+        tzd_ptr_check_who(p, 1, &me);
+        tzd_hp_read(p.addr, 1);
+        if (!*p.addr)
+            break;
+    }
     q = tzd_malloc(n + 1);
     if (q.base) {
         if (n)
-            tzd_memcpy(q, s, n);
+            tzd_copy_bytes(q.addr, s.addr, n);
         tzd_ptr_store8(tzd_ptr_add(q, (long) n), 0);
     }
     return q;
 }
 
+/* For the search that follows a group's pointers (pointer.h, TZD_FLOW).
+   The allocator gives out memory and takes it back; realloc gives back
+   the block it was given (moved or not: the same contents); strdup
+   reads its string as itself.  */
+TZD_FLOW("f tzd_malloc 1 0 tzd_malloc stdlib.c\\n"
+         "f tzd_calloc 2 0 tzd_calloc stdlib.c\\n"
+         "f tzd_aligned_alloc 2 0 tzd_aligned_alloc stdlib.c\\n"
+         "f tzd_free 1 0 tzd_free stdlib.c\\n"
+         "f tzd_realloc 2 0 tzd_realloc stdlib.c\\n"
+         "r P0\\n"
+         "f tzd_reallocarray 3 0 tzd_reallocarray stdlib.c\\n"
+         "r P0\\n"
+         "f tzd___sched_cpualloc 1 0 tzd___sched_cpualloc stdlib.c\\n"
+         "f tzd___sched_cpufree 1 0 tzd___sched_cpufree stdlib.c\\n"
+         "f tzd_exit 1 0 tzd_exit stdlib.c\\n"
+         "f tzd_abort 0 0 tzd_abort stdlib.c\\n"
+         "f tzd_strdup 1 0 strdup stdlib.c\\n"
+         "c P0 stdlib.c\\n"
+         "f tzd_strndup 2 0 strndup stdlib.c\\n"
+         "c P0 stdlib.c\\n");

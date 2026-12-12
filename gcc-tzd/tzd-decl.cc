@@ -26,6 +26,7 @@
 #include "c-family/c-pragma.h"
 #include "c-family/c-pretty-print.h"
 #include "gcc-rich-location.h"
+#include "builtins.h"
 #include "tzd-tree.h"
 
 /* ------------------------------------------------------------------ */
@@ -522,10 +523,15 @@ void clear_float_const_decimal64 (void) { float_const_decimal64 = false; }
 void push_file_scope (void) {}
 void pop_file_scope (void) {}
 
+extern void tzd_flow_statics (void);
+
 void
 c_parse_file (void)
 {
   tzd_parse_file ();
+  /* The pointers in the unit's static initializers (tzd-pass.cc,
+     task #124).  */
+  tzd_flow_statics ();
 }
 
 void
@@ -636,6 +642,44 @@ const scoped_attribute_specs std_attribute_table =
   nullptr, { std_attributes }
 };
 
+/* `malloc` as the search for writers reads it (tzd-pass.cc, record m):
+   what the function returns is new memory.  The parser hands the
+   attribute over under this name; GCC's own `malloc` (and what the
+   optimizers conclude from it) is not given.  Nothing is left on the
+   declaration: only the function's name is kept.  */
+static GTY(()) tree new_memory_fns;
+
+bool
+tzd_new_memory_p (tree fn)
+{
+  for (tree t = new_memory_fns; t; t = TREE_CHAIN (t))
+    if (TREE_VALUE (t) == DECL_NAME (fn))
+      return true;
+  return false;
+}
+
+static tree
+handle_new_memory_attribute (tree *node, tree, tree, int, bool *no_add_attrs)
+{
+  if (TREE_CODE (*node) == FUNCTION_DECL && DECL_NAME (*node)
+      && !tzd_new_memory_p (*node))
+    new_memory_fns = tree_cons (NULL_TREE, DECL_NAME (*node), new_memory_fns);
+  *no_add_attrs = true;
+  return NULL_TREE;
+}
+
+static const attribute_spec tzd_own_attributes[] =
+{
+  { "tzd_new_memory", 0, 0, false, false, false, false,
+    handle_new_memory_attribute, NULL },
+};
+
+extern const scoped_attribute_specs tzd_own_attribute_table;
+const scoped_attribute_specs tzd_own_attribute_table =
+{
+  "gnu", { tzd_own_attributes }
+};
+
 /* Named address spaces (i386-c.cc registers __seg_fs/__seg_gs).  */
 void
 c_register_addr_space (const char *word, addr_space_t as)
@@ -688,6 +732,24 @@ tzd_init (void)
 
   input_location = BUILTINS_LOCATION;
   c_common_nodes_and_builtins ();
+  /* GCC's own block operations (clearing a large local, copying a large
+     struct) are library calls with the native ABI -- raw addresses in
+     registers.  In user mode memset & co. are Managed C (libd's, and
+     libc2d's checked ones: a pointer is a 24-byte record), so those
+     calls go to libc2d's byte-only versions instead (task #83: OpenSSH's
+     char buf[16384] was cleared through libd's memset, which took stack
+     garbage for the pointer).  The bounds entries of pointer slots are
+     moved by the front end's own calls (tzd_sh_copy & co.); a user call
+     of memset or __builtin_memset still goes to the checked version.  */
+  if (!flag_tzd_kernel)
+    {
+      set_builtin_user_assembler_name
+	(builtin_decl_explicit (BUILT_IN_MEMCPY), "__tzd_raw_memcpy");
+      set_builtin_user_assembler_name
+	(builtin_decl_explicit (BUILT_IN_MEMMOVE), "__tzd_raw_memmove");
+      set_builtin_user_assembler_name
+	(builtin_decl_explicit (BUILT_IN_MEMSET), "__tzd_raw_memset");
+    }
 
   truthvalue_type_node = integer_type_node;
   truthvalue_true_node = integer_one_node;

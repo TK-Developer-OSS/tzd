@@ -1,0 +1,22 @@
+select count(*) from json_each('[1,2,{"a":3}]');
+select key,value from json_tree('{"a":[1,2],"b":"x"}') where type!='object';
+select * from json_each('[1,2') limit 1;
+select count(*) from pragma_table_list;
+select name from pragma_function_list where name='abs' limit 1;
+create table t(a,b); insert into t values(1,2);
+select name from pragma_table_info('t');
+select sum(value) from generate_series(1,10,2);
+select value from generate_series(5,1,-2);
+select count(*)>0 from completion('sel');
+select count(*)>0 from fsdir('/etc/hostname');
+create virtual table f using fts5(x, tokenize='porter unicode61');
+insert into f values('hello world'),('running runs');
+select highlight(f,0,'[',']') from f where f match 'run';
+select bm25(f), snippet(f,0,'<','>','..',3) from f where f match 'hello';
+insert into f(f) values('optimize'); insert into f(f) values('integrity-check');
+create virtual table fv using fts5vocab(f,row); select count(*) from fv;
+begin; insert into f values('abc'); savepoint s; insert into f values('def'); rollback to s; commit;
+delete from f where rowid=1; update f set x='zzz' where rowid=2; select count(*) from f;
+alter table f rename to g; drop table g;
+.eqp on
+select * from t where a=1 order by b;

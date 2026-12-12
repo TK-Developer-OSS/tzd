@@ -85,11 +85,6 @@ extern bool tzd_lazy_pointer_p (const char *type, const char *field);
    SAVED_VAR.desired_setting), so the copied slots stay 8-byte aligned and
    keep their bounds.  Returns N, or 0.  */
 extern int tzd_align_member (const char *type, const char *field);
-/* `#pragma tzd whole_member TYPE.FIELD` (task #70): &p->FIELD of struct or
-   union TYPE keeps the bounds p was reached with (the whole allocation)
-   instead of narrowing to the member -- bison's stack relocation copies a
-   whole stack to &yyptr->yyss_alloc of union yyalloc.  */
-extern bool tzd_whole_member_p (const char *type, const char *field);
 /* `#pragma tzd fnptr_holds TYPE.FIELD T1 [T2 ...]` (task #70): the
    function-pointer member FIELD of struct TYPE may also hold pointers to
    T1, T2, ... (struct tags, typedef names or `char`), cast to the function
@@ -123,6 +118,93 @@ extern bool tzd_refuse_call_p (const char *function, long *value);
    header's, takes the managed calling convention, so callers and the
    definition agree.  */
 #define TZD_PRAGMA_MANAGED_OVERRIDE 9
+/* `#pragma tzd libd` (task #83): the unit is built on libd, the scratch
+   system's C library compiled by cc1tzd -- there is no host libc behind
+   it, so no extern declaration names a host object (environ, optarg,
+   stdin, ...): those are ordinary Managed C objects of libd.  bin/tzd
+   --libd puts it first in every unit.  */
+#define TZD_PRAGMA_LIBD 10
+extern bool tzd_pragma_libd;
+/* `#pragma tzd arg_block`: the program treats the kernel's argument
+   block (the argv strings and the environment strings, back to back) as
+   one object, as setproctitle implementations do.  Program-wide: the
+   unit references tzd_arg_block, which links the run-time part in
+   (libc2d/src/argblock.c); the start-up then gives adjacent strings the
+   bounds of the whole run.  Without it each string is its own object.  */
+#define TZD_PRAGMA_ARG_BLOCK 11
+extern bool tzd_pragma_arg_block;
+/* `#pragma tzd integer_in_pointer`: in this unit an explicit cast of a
+   computed integer to an object pointer type is an integer carried in a
+   pointer-typed slot, not an address (gnulib's readutmp keeps string
+   offsets in char * members until the strings have their final place,
+   then adds the base back).  It is what `(void *) n` already is
+   everywhere: a value with no object behind it; it can be stored,
+   compared and cast back, and any access through it traps.  Without the
+   pragma such a cast is an error (spec 7): the code does not say
+   whether it means an address.  */
+#define TZD_PRAGMA_INTEGER_IN_POINTER 12
+extern bool tzd_pragma_integer_in_pointer;
+/* `#pragma tzd pointer_via_integer`: in this unit a pointer rebuilt,
+   inside one expression, from an integer that was made from one pointer
+   (a cast, then +, -, &, |, ^ with plain integers, then a cast back) is
+   that pointer moved: it keeps the bounds of the pointer it came from,
+   and an access is checked against them as before.  Aligning a pointer
+   (busybox pwd_grp.c) and tag bits in a pointer's low bits (urcu
+   rculfhash) are written this way.  Without the pragma the cast back is
+   an error (spec 7, task #79): the code does not say that the integer
+   is still that pointer.  It does not follow an integer through a
+   variable.  */
+#define TZD_PRAGMA_POINTER_VIA_INTEGER 13
+/* `#pragma tzd member_reach TYPE.FIELD LIMIT` (task #116, TK 2026-12-07):
+   the address of FIELD of struct or union TYPE reaches from the start of
+   FIELD up to LIMIT, a fixed extent inside one TYPE object, instead of
+   FIELD's own bytes:
+     end          the end of the TYPE object
+     through G    the end of member G of the same TYPE
+     bytes N      N bytes from the start of FIELD
+     alloc        the end of the bounds the object was reached with (an
+		  array declared smaller than it is allocated)
+   The limit is followed by `writer F1 F2 ...`: the functions in which
+   the reach applies.  In any other function the address of FIELD has
+   FIELD's own bounds.  A reach with no writer is an error.
+   Checked when the address is formed: the extent must lie inside the
+   bounds the object was reached with.  The same on a member declaration:
+   `// @tzd reach=end writer=F1,F2` (`reach=through:G`, `reach=bytes:N`,
+   `reach=alloc`).
+   It replaces `#pragma tzd whole_member` (task #70), which did not say
+   how far the member reaches.
+   tzd_member_reach returns "LIMIT;F1,F2" (the limit as that value text),
+   or NULL.  */
+#define TZD_PRAGMA_MEMBER_REACH 14
+extern const char *tzd_member_reach (const char *type, const char *field);
+extern bool tzd_member_reach_entry (int i, const char **type,
+				    const char **field, const char **spec);
+extern bool tzd_group_entry (int i, const char **name, const char **writers,
+			     const char **onetime);
+extern bool tzd_group_lists (const char *g, const char *writers,
+			     const char *onetime, location_t loc,
+			     const char **w, const char **o);
+extern bool tzd_group_find (const char *g, const char **writers,
+			    const char **onetime);
+extern bool tzd_name_in_list_p (const char *list, const char *name);
+extern bool tzd_name_listed_p (const char *name);
+extern bool tzd_fn_tag_add (const char *fn, const char *names,
+			    location_t loc);
+extern const char *tzd_fn_tags (const char *fn);
+extern bool tzd_given_name_p (const char *name);
+/* Kernel mode: `// @tzd unit=groups` was seen (task #139); the
+   `// @tzd memory=NAME group=G` annotations (task #140).  */
+extern bool tzd_groups_unit;
+extern bool tzd_memory_entry (int i, const char **name, const char **group,
+			      const char **fields, location_t *loc);
+/* `// @tzd variable=NAME group=G` (task #142): the group of the
+   variable named NAME, or NULL; *LOC is the annotation's place.  */
+extern const char *tzd_var_group (const char *name, location_t *loc);
+extern bool tzd_var_entry (int i, const char **name, const char **group);
+/* `// @tzd kept=TYPE.MEMBER group=G` (task #144).  */
+extern bool tzd_kept_entry (int i, const char **member, const char **group,
+			    location_t *loc);
+extern bool tzd_pragma_pointer_via_integer;
 extern bool tzd_managed_override_p (const char *name);
 
 extern void tzd_lex_init (const char *main_file);

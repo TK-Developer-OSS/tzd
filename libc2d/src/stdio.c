@@ -15,10 +15,17 @@ int tzd_putchar(int c)
     return (unsigned char) c;
 }
 
+/* puts and printf read their strings as themselves: a group that lists
+   them (onetime=puts) lends them a member for the call (task #121).  */
+TZD_NM(tzd_puts, puts);
+TZD_NM(tzd_printf, printf);
+
 int tzd_puts(tzd_ptr s)
 {
-    tzd_size_t n = tzd_strlen(s);
-    out(s, n);
+    TZD_WHO(me, tzd_puts, puts);
+    tzd_size_t n = tzd_str_len_who(s, &me);
+    if (n)
+        tzd_sys_write_who(1, s, n, &me);
     tzd_putchar('\n');
     return (int) n + 1;
 }
@@ -42,7 +49,8 @@ static int put_num(unsigned long v, unsigned base, int neg)
 int tzd_printf(tzd_ptr fmt, ...)
 {
     __builtin_va_list ap;
-    tzd_size_t i = 0, len = tzd_strlen(fmt);
+    TZD_WHO(me, tzd_printf, printf);
+    tzd_size_t i = 0, len = tzd_str_len_who(fmt, &me);
     int total = 0;
 
     __builtin_va_start(ap, fmt);
@@ -68,8 +76,9 @@ int tzd_printf(tzd_ptr fmt, ...)
         case 'c': tzd_putchar(__builtin_va_arg(ap, int)); total++; break;
         case 's': {
             tzd_ptr s = __builtin_va_arg(ap, tzd_ptr);
-            tzd_size_t n = tzd_strlen(s);
-            out(s, n);
+            tzd_size_t n = tzd_str_len_who(s, &me);
+            if (n)
+                tzd_sys_write_who(1, s, n, &me);
             total += (int) n;
             break;
         }
@@ -80,3 +89,12 @@ int tzd_printf(tzd_ptr fmt, ...)
     __builtin_va_end(ap);
     return total;
 }
+
+/* For the search that follows a group's pointers (pointer.h, TZD_FLOW):
+   puts and printf read their strings as themselves.  */
+TZD_FLOW("f tzd_putchar 1 0 tzd_putchar stdio.c\\n"
+         "f tzd_puts 1 0 puts stdio.c\\n"
+         "c P0 stdio.c\\n"
+         "f tzd_printf 1 1 printf stdio.c\\n"
+         "c P0 stdio.c\\n"
+         "c V stdio.c\\n");

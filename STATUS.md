@@ -11,7 +11,7 @@ and `SPEC.md` (ChatGPT-drafted v0.1; only items TK marks 完了 in task.md are a
 | `gcc-tzd/` | TzD front end. **cc1tzd no longer links GCC's `c/`** (only c-family/ for preprocessor, options, builtins). `tzd-lex.{h,cc}` lexer boundary (tokens carry decoded literal values), `tzd-parse.cc` own parser + type resolution + managed-pointer lowering to GENERIC, `tzd-decl.cc` scopes/builtins/GC node layout and the entry points c-family expects (C-parser-only ones report "not supported"), `tzd-lang.cc` hooks, `tzd-opts.cc` forked c-opts.cc, `tzd-tree.h`. |
 | `libc2d/` | libc replacement around the host libc. `src/` = the runtime in hand-lowered C (`tzd_ptr {addr, base, size}`): bounds table, wipe, trap, register clear, syscall leaf, stdio subset, malloc/free/realloc, own `_start`, `main.c` (native main wrapping argv/envp, #25), `boundary.c` (`T **` marshalling to the host, #23). `tzd/` = ISO C parts written in **Managed C** and compiled by cc1tzd (string/memory and ctype written from the C standard; abs/labs/atoi/atol/strtol/strtoul; qsort; the printf family: one formatter, sprintf stops at the destination's bounds, `%n` traps, floating point still via the host snprintf); its share grows until libc2d becomes libd (#43). `apache-needed.md` = what Apache imports. |
 | `bin/tzd` | Driver wrapper: `tzd x.d -o x`, `tzd x.c -o x` (both via cc1tzd), `--nolibc` links libc2d only, `--host` uses the host's system headers + libc through the raw-C boundary (#24). |
-| `tests/cve/` | CVE acceptance demos (not published). |
+| `tests/cve/` | `run_cve_2003_0542.sh`: acceptance demo for #19 (fix reverted in a copy with `tests/apache-patches/` applied — the same source as `run_apache.sh`, built by plain GCC and by cc1tzd; baseline segfaults, Managed C traps). |
 | `tests/apache-patches/` | TzD-side changes to Apache applied by `run_apache.sh` to a copy of the source (scoreboard holds no pointers, #33; pool parts get their own bounds with `__tzd_narrow`, #13). |
 | `tests/apache-pool/` | `run_pool.sh`: #13 demo on the real alloc.c (overflow into the next pool object: plain GCC corrupts it silently, Managed C traps). |
 | `tests/kernel/` | Linux 6.12 guest (#42): `build_kernel.sh` (baseline by plain GCC 14.4, out of tree in `work/linux/build-base`), `run_boot.sh` (QEMU, busybox initramfs, user net with hostfwd 127.0.0.1:18080→80), `run_survey.sh` (every kernel .c through cc1tzd via `survey-cc.sh`, falls back to GCC; output capped, older surveys gzipped and rotated in `work/linux/survey-archive`), `patches/` (TzD-side kernel changes, applied once by `apply_patches.sh`: source the TzD rules require to be written differently). |
@@ -91,6 +91,8 @@ and `SPEC.md` (ChatGPT-drafted v0.1; only items TK marks 完了 in task.md are a
 All 53 Apache sources of the baseline build compile with cc1tzd (`--host`, -O0 and -O2), link with libc2d + host libc, and
 the server answers: `-v`, `-t`, GET / 200, 404, mod_autoindex listing, 8 requests to the preforked server, clean shutdown,
 no trap (`tests/run_apache.sh`).
+First CVE demo (#19): CVE-2003-0542 re-introduced -> plain GCC build: segfault (stack smash); Managed C build: trap at
+the overflowing write (regex engine.c:212); fixed Managed C build: 200 (`tests/cve/run_cve_2003_0542.sh`).
 #27 (sizeof(T *) was 24, hsregex mismatched 65-192 state regexes) is resolved by the (b) representation: sizeof(char *) == 8,
 the Managed C hsregex matches 10-180 state patterns.
 

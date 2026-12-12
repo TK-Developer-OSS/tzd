@@ -205,13 +205,46 @@ int tzd_ptr_valid(tzd_ptr p, tzd_size_t n)
     return off <= p.size && n <= p.size - off;
 }
 
+/* WHO: the hand-written function doing the access, when a group may name
+   it (TZD_WHO); null for the rest of the runtime, which holds no group.  */
+void tzd_ptr_check_who(tzd_ptr p, tzd_size_t n, const struct tzd_who *who)
+{
+    if (p.base == 0)
+        tzd_trap("libc2d: null pointer access\n");
+    if (!tzd_ptr_valid(p, n))
+        /* Returns for an access inside a member's open reach by a holder
+           of its group (reach.c).  */
+        tzd_bounds_fail("libc2d: out-of-bounds access\n", p.addr, p.base,
+                        p.size, n, who);
+    /* In bounds, but the heap block may be gone (task #8).  */
+    if (n && tzd_hp_live(p.base) == 0)
+        tzd_trap_bounds("libc2d: use of freed heap memory\n", p.addr, p.base,
+                        p.size, n);
+}
+
+/* The length of the string S, read by WHO.  */
+tzd_size_t tzd_str_len_who(tzd_ptr s, const struct tzd_who *who)
+{
+    tzd_size_t n = 0;
+    for (;;) {
+        tzd_ptr p = tzd_ptr_add(s, (tzd_ptrdiff_t) n);
+        tzd_ptr_check_who(p, 1, who);
+        tzd_hp_read(p.addr, 1);
+        if (!*p.addr)
+            return n;
+        n++;
+    }
+}
+
 void tzd_ptr_check(tzd_ptr p, tzd_size_t n)
 {
     if (p.base == 0)
         tzd_trap("libc2d: null pointer access\n");
     if (!tzd_ptr_valid(p, n))
-        tzd_trap_bounds("libc2d: out-of-bounds access\n", p.addr, p.base,
-                        p.size, n);
+        /* Returns for an access inside a member's open reach by a holder
+           of its group (reach.c); the runtime's own code holds none.  */
+        tzd_bounds_fail("libc2d: out-of-bounds access\n", p.addr, p.base,
+                        p.size, n, 0);
     /* In bounds, but the heap block may be gone (task #8).  */
     if (n && tzd_hp_live(p.base) == 0)
         tzd_trap_bounds("libc2d: use of freed heap memory\n", p.addr, p.base,
@@ -246,3 +279,6 @@ void *tzd_ptr_pointer_out(tzd_ptr p, tzd_size_t n)
     tzd_hp_read(p.addr, n);
     return p.addr;
 }
+
+/* For the search that follows a group's pointers (pointer.h, TZD_FLOW).  */
+TZD_FLOW("f tzd_trap 1 0 tzd_trap pointer.c\\n");

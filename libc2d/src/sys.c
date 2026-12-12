@@ -16,6 +16,15 @@ long tzd_sys_write(int fd, tzd_ptr buf, tzd_size_t n)
     return sys3(1, fd, (long) tzd_ptr_pointer_out(buf, n), (long) n);
 }
 
+/* The same, the bytes read by WHO (pointer.h).  */
+long tzd_sys_write_who(int fd, tzd_ptr buf, tzd_size_t n,
+                       const struct tzd_who *who)
+{
+    tzd_ptr_check_who(buf, n, who);
+    tzd_hp_read(buf.addr, n);
+    return sys3(1, fd, (long) buf.addr, (long) n);
+}
+
 void tzd_sys_exit(int status)
 {
     for (;;)
@@ -64,9 +73,45 @@ void *tzd_sys_mmap(tzd_size_t len)
     return mmap_flags(len, 0x22);            /* MAP_PRIVATE|MAP_ANONYMOUS */
 }
 
+/* Memory calls after start-up (task #62).  A program may install a
+   system call filter (seccomp) written for what an ordinary C library's
+   allocator does: plain private anonymous mmap, mprotect, madvise,
+   munmap.  The run time keeps to those once the program runs: the one
+   call with MAP_NORESERVE is the reservation below, made at start-up
+   (the bounds table is set up before main and before constructors);
+   everything lazily filled comes out of it with mprotect, and retired
+   memory goes back with mprotect + madvise.  The reservation is address
+   space only (PROT_NONE, MAP_NORESERVE): pages turned on inside it are
+   not charged until touched, as with a direct MAP_NORESERVE mapping.  */
+#define RSV_SPAN (1UL << 44)
+static unsigned long rsv_lo, rsv_next;
+
 void *tzd_sys_mmap_noreserve(tzd_size_t len)
 {
+    unsigned long off;
+    len = (len + 4095) & ~4095UL;
+    if (!rsv_lo) {
+        unsigned long lo = (unsigned long) tzd_sys_mmap_at(0, RSV_SPAN, 0, 0x4000);
+        if (lo && !__sync_bool_compare_and_swap(&rsv_lo, 0, lo))
+            tzd_sys_munmap((void *) lo, RSV_SPAN);
+    }
+    if (rsv_lo) {
+        off = __sync_fetch_and_add(&rsv_next, len);
+        if (off + len <= RSV_SPAN && off + len >= off
+            && tzd_sys_mprotect((void *) (rsv_lo + off), len, 3) == 0)
+            return (void *) (rsv_lo + off);
+    }
     return mmap_flags(len, 0x4022);          /* ... |MAP_NORESERVE */
+}
+
+/* Retire [addr, addr+len) of a reservation for good: no access, pages
+   dropped.  The mapping stays (the address is never handed out again)
+   and keeps its flags, so neighbours merge.  0 on success.  */
+int tzd_sys_retire(void *addr, tzd_size_t len)
+{
+    if (tzd_sys_mprotect(addr, len, 0) != 0)
+        return -1;
+    return tzd_sys_madvise(addr, len, 4 /* MADV_DONTNEED */);
 }
 
 int tzd_sys_munmap(void *addr, tzd_size_t len)

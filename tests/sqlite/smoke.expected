@@ -1,0 +1,16 @@
+wal
+20000|100005000.0|user1|user9999
+user12345
+20000
+5000.25
+1|the [quick] [brown] fox
+3|[quick] [brown] dogs
+1
+2
+c|[1,10,100]
+user20000,user19999,user19998
+9|5.5|1
+8|5.0|2
+7|4.5|3
+ok
+0|0|0

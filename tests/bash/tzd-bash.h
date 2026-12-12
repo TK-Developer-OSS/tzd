@@ -18,13 +18,23 @@
      restored variable trapped when read (subst_assign_varlist).  Aligned
      to 8, the copies keep their bounds.  */
 #pragma tzd align_member SAVED_VAR.desired_setting 8
+/* - SAVED_VAR.desired_setting is declared [1] and allocated with the
+     saved variable's size ("actual size is `size'"); the SAVED_VAR is the
+     last member of UNWIND_ELT's sv.  Each level reaches the allocation,
+     for the function that saves, the one that hands the SAVED_VAR over
+     (restore_variable (&elt->sv.v)) and the one that restores
+     (task #116, #119).  */
+// @tzd member=SAVED_VAR.desired_setting group=unwind_saved writer=unwind_protect_mem_internal,unwind_frame_run_internal,restore_variable onetime=memcpy reach=alloc
+// @tzd member=uwp.sv group=unwind_saved reach=alloc
+// @tzd member=uwp.sv.v group=unwind_saved reach=alloc
 
-/* - whole_member yyalloc.yyss_alloc (task #70): bison's YYSTACK_RELOCATE
+/* - yyalloc.yyss_alloc, yyalloc.yyvs_alloc (task #70, #116): bison's YYSTACK_RELOCATE
      (y.tab.c) copies the whole state stack to &yyptr->yyss_alloc of the
-     newly allocated array of union yyalloc and keeps indexing from there.
-     The member's address keeps the allocation's bounds instead of one
-     element's (yyvs_alloc, a union at offset 0, already does).  */
-#pragma tzd whole_member yyalloc.yyss_alloc
+     newly allocated array of union yyalloc and keeps indexing from there;
+     the value stack likewise, to &yyptr->yyvs_alloc.  Each member's
+     address reaches the allocation, in yyparse.  */
+// @tzd member=yyalloc.yyss_alloc group=bison_stack writer=yyparse onetime=memcpy reach=alloc
+// @tzd member=yyalloc.yyvs_alloc group=bison_stack reach=alloc
 
 /* - fnptr_holds _keymap_entry.function _keymap_entry char (TK 2026-11-16):
      readline's KEYMAP_ENTRY.function holds a command function (ISFUNC), a

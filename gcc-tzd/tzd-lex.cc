@@ -3,6 +3,7 @@
 #include "config.h"
 #include "system.h"
 #include "coretypes.h"
+#include "options.h"
 #include "cpplib.h"
 #include "input.h"
 #include "diagnostic-core.h"
@@ -60,6 +61,10 @@ tzd_lex_init (const char *main_file)
    tzd-opts.cc).  */
 bool tzd_pragma_atomics;
 bool tzd_pragma_returns_twice;
+bool tzd_pragma_libd;
+bool tzd_pragma_arg_block;
+bool tzd_pragma_integer_in_pointer;
+bool tzd_pragma_pointer_via_integer;
 
 /* The TYPE.FIELD pairs of `#pragma tzd lazy_pointer` and of
    `#pragma tzd align_member` (with N).  */
@@ -238,16 +243,6 @@ fnptr_holds_pragma (cpp_reader *pfile, location_t loc)
   tzd_fh_n++;
 }
 
-bool
-tzd_whole_member_p (const char *type, const char *field)
-{
-  for (int i = 0; i < tzd_wh_n; i++)
-    if (strcmp (tzd_wh_type[i], type) == 0
-	&& strcmp (tzd_wh_field[i], field) == 0)
-      return true;
-  return false;
-}
-
 int
 tzd_align_member (const char *type, const char *field)
 {
@@ -266,6 +261,605 @@ tzd_lazy_pointer_p (const char *type, const char *field)
 	&& strcmp (tzd_lazy_field[i], field) == 0)
       return true;
   return false;
+}
+
+#define TZD_REACH_MAX 256
+static const char *tzd_mr_type[TZD_REACH_MAX], *tzd_mr_field[TZD_REACH_MAX];
+static const char *tzd_mr_spec[TZD_REACH_MAX];
+static int tzd_mr_n;
+
+/* Entry I of the table (for the paths, which the parser resolves when
+   it sees their root); false past the end.  */
+bool
+tzd_member_reach_entry (int i, const char **type, const char **field,
+			const char **spec)
+{
+  if (i >= tzd_mr_n)
+    return false;
+  *type = tzd_mr_type[i];
+  *field = tzd_mr_field[i];
+  *spec = tzd_mr_spec[i];
+  return true;
+}
+
+const char *
+tzd_member_reach (const char *type, const char *field)
+{
+  for (int i = 0; i < tzd_mr_n; i++)
+    if (strcmp (tzd_mr_type[i], type) == 0
+	&& strcmp (tzd_mr_field[i], field) == 0)
+      return tzd_mr_spec[i];
+  return NULL;
+}
+
+/* Groups (task #79, #116, #120, #121): one list of writers and one of
+   onetime names per group name in a unit, for the variables and the
+   members that name the group alike.  The lists hold names, not
+   functions: a function has its own function name and the group names
+   given to it (tzd_fn_tags).  The first annotation of group G fixes the
+   lists: WRITERS and ONETIME ("N1,N2"), or NULL for none.  A later one
+   gives the same lists or leaves them out.  Sets *W and *O to the
+   group's lists; false after an error.  */
+#define TZD_GROUP_MAX 256
+static const char *tzd_grp_name[TZD_GROUP_MAX], *tzd_grp_writers[TZD_GROUP_MAX],
+		  *tzd_grp_onetime[TZD_GROUP_MAX];
+static int tzd_grp_n;
+
+/* A name: letters, digits, '_' and '-'.  */
+static bool
+name_char_p (int c)
+{
+  return ISALNUM (c) || c == '_' || c == '-';
+}
+
+/* LIST is names separated by ','.  */
+static bool
+name_list_p (const char *list)
+{
+  for (const char *q = list; *q; q++)
+    if (!name_char_p (*q)
+	&& !(*q == ',' && q != list && q[1] && q[1] != ','))
+      return false;
+  return *list != 0;
+}
+
+bool
+tzd_group_lists (const char *g, const char *writers, const char *onetime,
+		 location_t loc, const char **w, const char **o)
+{
+  *w = *o = NULL;
+  if (!name_list_p (g) || strchr (g, ','))
+    {
+      error_at (loc, "group name %qs: letters, digits, %<_%> and %<-%> "
+		"only", g);
+      return false;
+    }
+  if ((writers && !name_list_p (writers))
+      || (onetime && !name_list_p (onetime)))
+    {
+      error_at (loc, "%qs: names (letters, digits, %<_%>, %<-%>) "
+		"separated by %<,%>", writers && !name_list_p (writers)
+		? writers : onetime);
+      return false;
+    }
+  for (int i = 0; i < tzd_grp_n; i++)
+    if (strcmp (tzd_grp_name[i], g) == 0)
+      {
+	const char *hw = tzd_grp_writers[i], *ho = tzd_grp_onetime[i];
+	if ((writers && (!hw || strcmp (writers, hw) != 0))
+	    || (onetime && (!ho || strcmp (onetime, ho) != 0)))
+	  {
+	    error_at (loc, "group %qs was declared with writer=%s "
+		      "onetime=%s: a later annotation of the group gives "
+		      "the same lists or leaves them out", g,
+		      hw ? hw : "(none)", ho ? ho : "(none)");
+	    return false;
+	  }
+	*w = hw;
+	*o = ho;
+	return true;
+      }
+  if (tzd_grp_n == TZD_GROUP_MAX)
+    {
+      error_at (loc, "too many groups in one unit");
+      return false;
+    }
+  tzd_grp_name[tzd_grp_n] = xstrdup (g);
+  tzd_grp_writers[tzd_grp_n] = writers ? xstrdup (writers) : NULL;
+  tzd_grp_onetime[tzd_grp_n] = onetime ? xstrdup (onetime) : NULL;
+  *w = tzd_grp_writers[tzd_grp_n];
+  *o = tzd_grp_onetime[tzd_grp_n];
+  tzd_grp_n++;
+  return true;
+}
+
+/* An annotation with writer= or onetime= was read (the whole unit is
+   read before it is parsed): enter its group now, so that a function is
+   known to be named by a group when its definition is parsed, wherever
+   the annotation stands.  The annotation itself is applied, and its
+   mistakes reported, when the parser reaches it (tzd_group_lists).  */
+static void
+group_prelist (const char *g, const char *writers, const char *onetime)
+{
+  if (!name_list_p (g) || strchr (g, ',')
+      || (writers && !name_list_p (writers))
+      || (onetime && !name_list_p (onetime))
+      || tzd_grp_n == TZD_GROUP_MAX)
+    return;
+  for (int i = 0; i < tzd_grp_n; i++)
+    if (strcmp (tzd_grp_name[i], g) == 0)
+      return;
+  tzd_grp_name[tzd_grp_n] = xstrdup (g);
+  tzd_grp_writers[tzd_grp_n] = writers ? xstrdup (writers) : NULL;
+  tzd_grp_onetime[tzd_grp_n] = onetime ? xstrdup (onetime) : NULL;
+  tzd_grp_n++;
+}
+
+/* Group I of the unit (its name and lists, NULL for none); false past
+   the end.  */
+bool
+tzd_group_entry (int i, const char **name, const char **writers,
+		 const char **onetime)
+{
+  if (i >= tzd_grp_n)
+    return false;
+  *name = tzd_grp_name[i];
+  *writers = tzd_grp_writers[i];
+  *onetime = tzd_grp_onetime[i];
+  return true;
+}
+
+/* The lists of group G, when the unit has declared it.  */
+bool
+tzd_group_find (const char *g, const char **writers, const char **onetime)
+{
+  for (int i = 0; i < tzd_grp_n; i++)
+    if (strcmp (tzd_grp_name[i], g) == 0)
+      {
+	*writers = tzd_grp_writers[i];
+	*onetime = tzd_grp_onetime[i];
+	return true;
+      }
+  return false;
+}
+
+/* Is NAME one of the names in LIST ("N1,N2", or NULL)?  */
+bool
+tzd_name_in_list_p (const char *list, const char *name)
+{
+  size_t n = strlen (name);
+  for (const char *s = list; s && *s; )
+    {
+      size_t k = strcspn (s, ",");
+      if (k == n && memcmp (s, name, n) == 0)
+	return true;
+      s += k;
+      if (*s == ',')
+	s++;
+    }
+  return false;
+}
+
+/* Does a list of a group declared so far in the unit hold NAME?  */
+bool
+tzd_name_listed_p (const char *name)
+{
+  for (int i = 0; i < tzd_grp_n; i++)
+    if (tzd_name_in_list_p (tzd_grp_writers[i], name)
+	|| tzd_name_in_list_p (tzd_grp_onetime[i], name))
+      return true;
+  return false;
+}
+
+/* Group names given to functions: `// @tzd group=N1,N2` right before a
+   function, or `// @tzd function=F group=N1,N2` anywhere before F is
+   defined (for sources compiled as they are).  A function with a group
+   name N is what the name N stands for in a writer= or onetime= list,
+   and a writer of group N itself.  */
+#define TZD_FNTAG_MAX 4096
+static const char *tzd_ft_fn[TZD_FNTAG_MAX], *tzd_ft_names[TZD_FNTAG_MAX];
+static int tzd_ft_n;
+
+bool
+tzd_fn_tag_add (const char *fn, const char *names, location_t loc)
+{
+  if (!name_list_p (names))
+    {
+      error_at (loc, "%qs: group names (letters, digits, %<_%>, %<-%>) "
+		"separated by %<,%>", names);
+      return false;
+    }
+  for (int i = 0; i < tzd_ft_n; i++)
+    if (strcmp (tzd_ft_fn[i], fn) == 0)
+      {
+	tzd_ft_names[i] = concat (tzd_ft_names[i], ",", names, NULL);
+	return true;
+      }
+  if (tzd_ft_n == TZD_FNTAG_MAX)
+    {
+      error_at (loc, "too many functions with group names in one unit");
+      return false;
+    }
+  tzd_ft_fn[tzd_ft_n] = xstrdup (fn);
+  tzd_ft_names[tzd_ft_n++] = xstrdup (names);
+  return true;
+}
+
+/* The group names given to function FN ("N1,N2"), or NULL.  */
+const char *
+tzd_fn_tags (const char *fn)
+{
+  for (int i = 0; i < tzd_ft_n; i++)
+    if (strcmp (tzd_ft_fn[i], fn) == 0)
+      return tzd_ft_names[i];
+  return NULL;
+}
+
+/* Is NAME a group name given to a function of the unit?  */
+bool
+tzd_given_name_p (const char *name)
+{
+  for (int i = 0; i < tzd_ft_n; i++)
+    if (tzd_name_in_list_p (tzd_ft_names[i], name))
+      return true;
+  return false;
+}
+
+/* `// @tzd function=F group=N1,N2`.  */
+static void
+function_annot (tzd_annot *a)
+{
+  const char *f = NULL, *g = NULL;
+  bool bad = false;
+  for (unsigned i = 0; i < a->n; i++)
+    {
+      const char **slot = (strcmp (a->key[i], "function") == 0 ? &f
+			   : strcmp (a->key[i], "group") == 0 ? &g : NULL);
+      if (!slot || *slot || !a->val[i])
+	bad = true;
+      else
+	*slot = a->val[i];
+    }
+  if (!bad && f)
+    for (const char *q = f; *q; q++)
+      if (!ISALNUM (*q) && *q != '_')
+	bad = true;
+  if (bad || !f || !g)
+    {
+      error_at (a->loc, "a %<@tzd function=%> annotation is %<function=F "
+		"group=N1,N2%> (task #120)");
+      return;
+    }
+  tzd_fn_tag_add (f, g, a->loc);
+}
+
+/* `// @tzd unit=groups` (kernel mode, task #139): this unit carries the
+   lists of the groups for the whole kernel (sections tzd_gl, tzd_grps,
+   tzd_mem); the other units name their functions only.  A list changes
+   in one place, and the other units stay as they were compiled.  */
+bool tzd_groups_unit;
+
+/* `// @tzd memory=NAME group=G writer=N1,N2 onetime=M1` (kernel mode,
+   task #140): the memory that the kernel runtime knows as NAME (kc2d:
+   "pagecache", the pages that hold the contents of files) belongs to
+   group G.  A store into it by a function that does not hold G stops
+   the kernel.  */
+#define TZD_MEM_MAX 64
+static char *tzd_mem_name[TZD_MEM_MAX];
+static char *tzd_mem_group[TZD_MEM_MAX];
+static char *tzd_mem_fields[TZD_MEM_MAX];
+static location_t tzd_mem_loc[TZD_MEM_MAX];
+static int tzd_mem_n;
+
+bool
+tzd_memory_entry (int i, const char **name, const char **group,
+		  const char **fields, location_t *loc)
+{
+  if (i < 0 || i >= tzd_mem_n)
+    return false;
+  *name = tzd_mem_name[i];
+  *group = tzd_mem_group[i];
+  *fields = tzd_mem_fields[i];
+  *loc = tzd_mem_loc[i];
+  return true;
+}
+
+/* TYPE.PATH or TYPE.PATH..LAST, names of letters, digits and '_'; PATH
+   is a member, or members that are structs down to a member (a.b.c).  */
+static bool
+fields_spec_p (const char *f)
+{
+  int part = 0;		/* 0 the type, 1 the path, 2 the last member */
+  bool in_name = false;
+  for (const char *q = f; *q; q++)
+    if (ISALNUM (*q) || *q == '_')
+      in_name = true;
+    else if (*q == '.' && q[1] == '.' && in_name && part == 1)
+      part = 2, in_name = false, q++;
+    else if (*q == '.' && in_name && part <= 1)
+      part = 1, in_name = false;
+    else
+      return false;
+  return in_name && part >= 1;
+}
+
+static void
+memory_annot (tzd_annot *a)
+{
+  const char *m = NULL, *g = NULL, *w = NULL, *o = NULL, *f = NULL;
+  bool bad = false;
+  for (unsigned i = 0; i < a->n; i++)
+    {
+      const char **slot = (strcmp (a->key[i], "memory") == 0 ? &m
+			   : strcmp (a->key[i], "fields") == 0 ? &f
+			   : strcmp (a->key[i], "group") == 0 ? &g
+			   : strcmp (a->key[i], "writer") == 0 ? &w
+			   : strcmp (a->key[i], "onetime") == 0 ? &o : NULL);
+      if (!slot || *slot || !a->val[i])
+	bad = true;
+      else
+	*slot = a->val[i];
+    }
+  if (!bad && m)
+    for (const char *q = m; *q; q++)
+      if (!ISALNUM (*q) && *q != '_' && *q != ':' && *q != '-')
+	bad = true;
+  if (bad || !m || !*m || !g || (f && !fields_spec_p (f)))
+    {
+      error_at (a->loc, "a %<@tzd memory=%> annotation is %<memory=NAME "
+		"group=G writer=N1,N2 onetime=M1%>, with %<fields=TYPE."
+		"FIRST..LAST%> for a part of each object (task #140, #142)");
+      return;
+    }
+  if (!flag_tzd_kernel)
+    {
+      error_at (a->loc, "%<@tzd memory=%> names memory of the kernel "
+		"runtime: kernel mode only (task #140)");
+      return;
+    }
+  if (!tzd_group_lists (g, w, o, a->loc, &w, &o))
+    return;
+  /* One part of a memory, one group: the same memory and fields again
+     give the same group.  */
+  for (int i = 0; i < tzd_mem_n; i++)
+    if (strcmp (tzd_mem_name[i], m) == 0
+	&& ((!f && !tzd_mem_fields[i])
+	    || (f && tzd_mem_fields[i]
+		&& strcmp (tzd_mem_fields[i], f) == 0)))
+      {
+	if (strcmp (tzd_mem_group[i], g) != 0)
+	  error_at (a->loc, "memory %qs belongs to group %qs: one memory, "
+		    "one group", m, tzd_mem_group[i]);
+	return;
+      }
+  if (tzd_mem_n == TZD_MEM_MAX)
+    {
+      error_at (a->loc, "too many %<@tzd memory=%> annotations");
+      return;
+    }
+  tzd_mem_name[tzd_mem_n] = xstrdup (m);
+  tzd_mem_group[tzd_mem_n] = xstrdup (g);
+  tzd_mem_fields[tzd_mem_n] = f ? xstrdup (f) : NULL;
+  tzd_mem_loc[tzd_mem_n] = a->loc;
+  tzd_mem_n++;
+}
+
+/* `// @tzd kept=TYPE.FIELD group=G` (kernel mode, task #144): a pointer
+   to memory of group G is kept in member MEMBER of struct TYPE, a
+   pointer with no type (void *).  The search for the writers of the
+   group's memory (bin/tzd-flow) cannot follow a pointer through such a
+   member; a place where it stops must be stated this way, or the
+   search fails.  The statement changes no check: whoever takes the
+   pointer from the member and stores through it is checked at run time
+   like any other function.  */
+#define TZD_KEPT_MAX 256
+static char *tzd_kept_member[TZD_KEPT_MAX];
+static char *tzd_kept_group[TZD_KEPT_MAX];
+static location_t tzd_kept_loc[TZD_KEPT_MAX];
+static int tzd_kept_n;
+
+bool
+tzd_kept_entry (int i, const char **member, const char **group,
+		location_t *loc)
+{
+  if (i < 0 || i >= tzd_kept_n)
+    return false;
+  *member = tzd_kept_member[i];
+  *group = tzd_kept_group[i];
+  *loc = tzd_kept_loc[i];
+  return true;
+}
+
+static void
+kept_annot (tzd_annot *a)
+{
+  const char *k = NULL, *g = NULL;
+  bool bad = false;
+  for (unsigned i = 0; i < a->n; i++)
+    {
+      const char **slot = (strcmp (a->key[i], "kept") == 0 ? &k
+			   : strcmp (a->key[i], "group") == 0 ? &g : NULL);
+      if (!slot || *slot || !a->val[i])
+	bad = true;
+      else
+	*slot = a->val[i];
+    }
+  if (bad || !k || !g || !fields_spec_p (k) || strstr (k, "..")
+      || strchr (strchr (k, '.') + 1, '.')
+      || !name_list_p (g) || strchr (g, ','))
+    {
+      error_at (a->loc, "a %<@tzd kept=%> annotation is %<kept=TYPE.FIELD "
+		"group=G%> (task #144)");
+      return;
+    }
+  if (!flag_tzd_kernel)
+    {
+      error_at (a->loc, "%<@tzd kept=%>: kernel mode only (task #144)");
+      return;
+    }
+  bool known = false;
+  for (int i = 0; i < tzd_grp_n; i++)
+    if (strcmp (tzd_grp_name[i], g) == 0)
+      known = true;
+  if (!known)
+    {
+      error_at (a->loc, "%<kept=%s%>: no group %qs in this unit", k, g);
+      return;
+    }
+  for (int i = 0; i < tzd_kept_n; i++)
+    if (strcmp (tzd_kept_member[i], k) == 0
+	&& strcmp (tzd_kept_group[i], g) == 0)
+      return;
+  if (tzd_kept_n == TZD_KEPT_MAX)
+    {
+      error_at (a->loc, "too many %<@tzd kept=%> annotations");
+      return;
+    }
+  tzd_kept_member[tzd_kept_n] = xstrdup (k);
+  tzd_kept_group[tzd_kept_n] = xstrdup (g);
+  tzd_kept_loc[tzd_kept_n] = a->loc;
+  tzd_kept_n++;
+}
+
+/* `// @tzd variable=NAME group=G writer=N1,N2 onetime=M1` (task #142):
+   the annotation of a variable with static storage, written away from
+   the variable's definition (for sources that are compiled as they
+   are).  It applies to the definition at file scope of a variable
+   named NAME in this unit; the keys and their meaning are those of the
+   annotation right before the variable.  */
+#define TZD_VAR_MAX 1024
+static char *tzd_var_name[TZD_VAR_MAX];
+static char *tzd_var_grp[TZD_VAR_MAX];
+static location_t tzd_var_loc[TZD_VAR_MAX];
+static int tzd_var_n;
+
+bool
+tzd_var_entry (int i, const char **name, const char **group)
+{
+  if (i < 0 || i >= tzd_var_n)
+    return false;
+  *name = tzd_var_name[i];
+  *group = tzd_var_grp[i];
+  return true;
+}
+
+const char *
+tzd_var_group (const char *name, location_t *loc)
+{
+  for (int i = 0; i < tzd_var_n; i++)
+    if (strcmp (tzd_var_name[i], name) == 0)
+      {
+	if (loc)
+	  *loc = tzd_var_loc[i];
+	return tzd_var_grp[i];
+      }
+  return NULL;
+}
+
+static void
+variable_annot (tzd_annot *a)
+{
+  const char *v = NULL, *g = NULL, *w = NULL, *o = NULL;
+  bool bad = false;
+  for (unsigned i = 0; i < a->n; i++)
+    {
+      const char **slot = (strcmp (a->key[i], "variable") == 0 ? &v
+			   : strcmp (a->key[i], "group") == 0 ? &g
+			   : strcmp (a->key[i], "writer") == 0 ? &w
+			   : strcmp (a->key[i], "onetime") == 0 ? &o : NULL);
+      if (!slot || *slot || !a->val[i])
+	bad = true;
+      else
+	*slot = a->val[i];
+    }
+  if (!bad && v)
+    for (const char *q = v; *q; q++)
+      if (!ISALNUM (*q) && *q != '_')
+	bad = true;
+  if (bad || !v || !*v || !g)
+    {
+      error_at (a->loc, "a %<@tzd variable=%> annotation is %<variable=NAME "
+		"group=G writer=N1,N2 onetime=M1%> (task #142)");
+      return;
+    }
+  if (!tzd_group_lists (g, w, o, a->loc, &w, &o))
+    return;
+  for (int i = 0; i < tzd_var_n; i++)
+    if (strcmp (tzd_var_name[i], v) == 0)
+      {
+	if (strcmp (tzd_var_grp[i], g) != 0)
+	  error_at (a->loc, "variable %qs belongs to group %qs: one "
+		    "variable, one group", v, tzd_var_grp[i]);
+	return;
+      }
+  if (tzd_var_n == TZD_VAR_MAX)
+    {
+      error_at (a->loc, "too many %<@tzd variable=%> annotations");
+      return;
+    }
+  tzd_var_name[tzd_var_n] = xstrdup (v);
+  tzd_var_grp[tzd_var_n] = xstrdup (g);
+  tzd_var_loc[tzd_var_n] = a->loc;
+  tzd_var_n++;
+}
+
+/* `// @tzd member=TYPE.FIELD group=G writer=N1,N2 reach=LIMIT`: the
+   annotation of a member, written away from the member's declaration
+   (for sources that are compiled as they are).  The keys and their
+   meaning are those of the annotation right before the member.  The
+   table holds "LIMIT;G".  */
+static void
+member_annot (tzd_annot *a)
+{
+  const char *m = NULL, *g = NULL, *w = NULL, *o = NULL, *rc = NULL;
+  bool bad = false;
+  for (unsigned i = 0; i < a->n; i++)
+    {
+      const char **slot = (strcmp (a->key[i], "member") == 0 ? &m
+			   : strcmp (a->key[i], "group") == 0 ? &g
+			   : strcmp (a->key[i], "writer") == 0 ? &w
+			   : strcmp (a->key[i], "onetime") == 0 ? &o
+			   : strcmp (a->key[i], "reach") == 0 ? &rc : NULL);
+      if (!slot || *slot || !a->val[i])
+	bad = true;
+      else
+	*slot = a->val[i];
+    }
+  /* TYPE.FIELD, or a path through members of unnamed types,
+     TYPE.FIELD.FIELD; the root is a type name, or FUNCTION:VARIABLE for
+     a variable whose type has no name.  */
+  const char *dot = m ? strchr (m, '.') : NULL;
+  bool shape = dot && dot != m && dot[1];
+  if (shape)
+    {
+      const char *colon = NULL;
+      for (const char *q = m; *q && shape; q++)
+	if (*q == '.')
+	  shape = q[1] && q[1] != '.' && q[1] != ':';
+	else if (*q == ':')
+	  shape = !colon && q < dot && q != m && q[1] != '.', colon = q;
+	else if (!ISALNUM (*q) && *q != '_')
+	  shape = false;
+    }
+  if (bad || !g || !rc || !shape)
+    {
+      error_at (a->loc, "a %<@tzd member=%> annotation is %<member=TYPE."
+		"FIELD group=G writer=N1,N2 onetime=M1 reach=LIMIT%>; the "
+		"member may be a path through unnamed types, and the root "
+		"%<FUNCTION:VARIABLE%> (task #116)");
+      return;
+    }
+  if (!tzd_group_lists (g, w, o, a->loc, &w, &o))
+    return;
+  if (tzd_mr_n == TZD_REACH_MAX)
+    {
+      error_at (a->loc, "too many %<@tzd member=%> annotations");
+      return;
+    }
+  tzd_mr_type[tzd_mr_n] = xstrndup (m, dot - m);
+  tzd_mr_field[tzd_mr_n] = xstrdup (dot + 1);
+  tzd_mr_spec[tzd_mr_n] = concat (rc, ";", g, NULL);
+  tzd_mr_n++;
 }
 
 /* The rest of `#pragma tzd lazy_pointer` / `align_member`: NAME . NAME
@@ -460,6 +1054,49 @@ tzd_lex_comment (cpp_reader *pfile, location_t loc, const unsigned char *text,
       error_at (loc, "empty %<@tzd%> annotation");
       return;
     }
+  for (unsigned i = 0; i < a->n; i++)
+    if (strcmp (a->key[i], "member") == 0
+	|| strcmp (a->key[i], "function") == 0
+	|| strcmp (a->key[i], "memory") == 0
+	|| strcmp (a->key[i], "variable") == 0
+	|| strcmp (a->key[i], "kept") == 0
+	|| strcmp (a->key[i], "unit") == 0)
+      {
+	/* Names its target itself: applies here, to no declaration.  */
+	a->used = true;
+	if (strcmp (a->key[i], "member") == 0)
+	  member_annot (a);
+	else if (strcmp (a->key[i], "memory") == 0)
+	  memory_annot (a);
+	else if (strcmp (a->key[i], "variable") == 0)
+	  variable_annot (a);
+	else if (strcmp (a->key[i], "kept") == 0)
+	  kept_annot (a);
+	else if (strcmp (a->key[i], "unit") == 0)
+	  {
+	    if (a->n != 1 || !a->val[i] || strcmp (a->val[i], "groups") != 0
+		|| !flag_tzd_kernel)
+	      error_at (a->loc, "a %<@tzd unit=%> annotation is "
+			"%<unit=groups%>, in kernel mode (task #139)");
+	    else
+	      tzd_groups_unit = true;
+	  }
+	else
+	  function_annot (a);
+	return;
+      }
+  {
+    const char *g = NULL, *w = NULL, *o = NULL;
+    for (unsigned i = 0; i < a->n; i++)
+      if (strcmp (a->key[i], "group") == 0)
+	g = a->val[i];
+      else if (strcmp (a->key[i], "writer") == 0)
+	w = a->val[i];
+      else if (strcmp (a->key[i], "onetime") == 0)
+	o = a->val[i];
+    if (g && (w || o))
+      group_prelist (g, w, o);
+  }
   int end_line = xl.line;
   for (const unsigned char *q = text; q < text + len; q++)
     if (*q == '\n')
@@ -577,6 +1214,14 @@ tzd_lex_next (cpp_reader *pfile, struct tzd_token *tok)
 	    tzd_pragma_atomics = true;
 	  else if (id == TZD_PRAGMA_RETURNS_TWICE)
 	    tzd_pragma_returns_twice = true;
+	  else if (id == TZD_PRAGMA_LIBD)
+	    tzd_pragma_libd = true;
+	  else if (id == TZD_PRAGMA_ARG_BLOCK)
+	    tzd_pragma_arg_block = true;
+	  else if (id == TZD_PRAGMA_INTEGER_IN_POINTER)
+	    tzd_pragma_integer_in_pointer = true;
+	  else if (id == TZD_PRAGMA_POINTER_VIA_INTEGER)
+	    tzd_pragma_pointer_via_integer = true;
 	  else if (id == TZD_PRAGMA_FNPTR_HOLDS)
 	    {
 	      fnptr_holds_pragma (pfile, t->src_loc);
@@ -597,12 +1242,18 @@ tzd_lex_next (cpp_reader *pfile, struct tzd_token *tok)
 	      managed_override_pragma (pfile, t->src_loc);
 	      continue;
 	    }
+	  else if (id == TZD_PRAGMA_WHOLE_MEMBER
+		   || id == TZD_PRAGMA_MEMBER_REACH)
+	    error_at (t->src_loc, "%<#pragma tzd %s%> is gone: write the "
+		      "annotation %<// @tzd member=TYPE.FIELD group=G "
+		      "writer=N1,N2 reach=LIMIT%>",
+		      id == TZD_PRAGMA_WHOLE_MEMBER ? "whole_member"
+						    : "member_reach");
 	  else if (id == TZD_PRAGMA_LAZY_POINTER
-		   || id == TZD_PRAGMA_ALIGN_MEMBER
-		   || id == TZD_PRAGMA_WHOLE_MEMBER)
+		   || id == TZD_PRAGMA_ALIGN_MEMBER)
 	    {
 	      member_pragma (pfile, t->src_loc, id == TZD_PRAGMA_ALIGN_MEMBER,
-			     id == TZD_PRAGMA_WHOLE_MEMBER);
+			     false);
 	      continue;
 	    }
 	  do

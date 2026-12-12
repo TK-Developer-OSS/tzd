@@ -33,10 +33,12 @@ extern void c_incomplete_type_error (location_t, const_tree, const_tree);
 extern tree c_reconstruct_complex_type (tree, tree);
 extern void c_print_identifier (FILE *, tree, int);
 extern const struct scoped_attribute_specs std_attribute_table;
+extern const struct scoped_attribute_specs tzd_own_attribute_table;
 
 static const scoped_attribute_specs *const tzd_attribute_table[] =
 {
   &std_attribute_table,
+  &tzd_own_attribute_table,
   &c_common_gnu_attribute_table,
   &c_common_format_attribute_table
 };

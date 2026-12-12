@@ -3,6 +3,8 @@
    its UNWIND_ELT) and copies them back later.  Aligned to 8, the saved
    copy of a pointer keeps its bounds and the restored pointer loads.  */
 #pragma tzd align_member SAVED_VAR.desired_setting 8
+/* desired_setting[1] holds more than one byte: named (task #116).  */
+// @tzd member=SAVED_VAR.desired_setting group=g writer=main onetime=memcpy reach=alloc
 #include <stdlib.h>
 #include <string.h>
 typedef struct {

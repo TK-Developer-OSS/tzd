@@ -1,0 +1,83 @@
+--- a/ssl/s3_lib.c	2026-12-02 22:14:19.898573502 +0900
++++ b/ssl/s3_lib.c	2026-12-02 22:14:19.923040993 +0900
+@@ -4322,23 +4322,23 @@
+     switch (cmd) {
+ #if !defined(OPENSSL_NO_DEPRECATED_3_0)
+     case SSL_CTRL_SET_TMP_DH_CB:
+-        sc->cert->dh_tmp_cb = (DH *(*)(SSL *, int, int))fp;
++        sc->cert->dh_tmp_cb = __tzd_fncast(DH *(*)(SSL *, int, int), fp);
+         ret = 1;
+         break;
+ #endif
+     case SSL_CTRL_SET_TLSEXT_DEBUG_CB:
+-        sc->ext.debug_cb = (void (*)(SSL *, int, int,
+-            const unsigned char *, int, void *))fp;
++        sc->ext.debug_cb = __tzd_fncast(void (*)(SSL *, int, int,
++            const unsigned char *, int, void *), fp);
+         ret = 1;
+         break;
+ 
+     case SSL_CTRL_SET_NOT_RESUMABLE_SESS_CB:
+-        sc->not_resumable_session_cb = (int (*)(SSL *, int))fp;
++        sc->not_resumable_session_cb = __tzd_fncast(int (*)(SSL *, int), fp);
+         ret = 1;
+         break;
+ 
+     case SSL_CTRL_SET_MSG_CALLBACK:
+-        sc->msg_callback = (ossl_msg_cb)fp;
++        sc->msg_callback = __tzd_fncast(ossl_msg_cb, fp);
+         return 1;
+     default:
+         break;
+@@ -4593,42 +4593,42 @@
+     switch (cmd) {
+ #if !defined(OPENSSL_NO_DEPRECATED_3_0)
+     case SSL_CTRL_SET_TMP_DH_CB: {
+-        ctx->cert->dh_tmp_cb = (DH *(*)(SSL *, int, int))fp;
++        ctx->cert->dh_tmp_cb = __tzd_fncast(DH *(*)(SSL *, int, int), fp);
+     } break;
+ #endif
+     case SSL_CTRL_SET_TLSEXT_SERVERNAME_CB:
+-        ctx->ext.servername_cb = (int (*)(SSL *, int *, void *))fp;
++        ctx->ext.servername_cb = __tzd_fncast(int (*)(SSL *, int *, void *), fp);
+         break;
+ 
+     case SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB:
+-        ctx->ext.status_cb = (int (*)(SSL *, void *))fp;
++        ctx->ext.status_cb = __tzd_fncast(int (*)(SSL *, void *), fp);
+         break;
+ 
+ #ifndef OPENSSL_NO_DEPRECATED_3_0
+     case SSL_CTRL_SET_TLSEXT_TICKET_KEY_CB:
+-        ctx->ext.ticket_key_cb = (int (*)(SSL *, unsigned char *,
++        ctx->ext.ticket_key_cb = __tzd_fncast(int (*)(SSL *, unsigned char *,
+             unsigned char *,
+             EVP_CIPHER_CTX *,
+-            HMAC_CTX *, int))fp;
++            HMAC_CTX *, int), fp);
+         break;
+ #endif
+ 
+ #ifndef OPENSSL_NO_SRP
+     case SSL_CTRL_SET_SRP_VERIFY_PARAM_CB:
+         ctx->srp_ctx.srp_Mask |= SSL_kSRP;
+-        ctx->srp_ctx.SRP_verify_param_callback = (int (*)(SSL *, void *))fp;
++        ctx->srp_ctx.SRP_verify_param_callback = __tzd_fncast(int (*)(SSL *, void *), fp);
+         break;
+     case SSL_CTRL_SET_TLS_EXT_SRP_USERNAME_CB:
+         ctx->srp_ctx.srp_Mask |= SSL_kSRP;
+-        ctx->srp_ctx.TLS_ext_srp_username_callback = (int (*)(SSL *, int *, void *))fp;
++        ctx->srp_ctx.TLS_ext_srp_username_callback = __tzd_fncast(int (*)(SSL *, int *, void *), fp);
+         break;
+     case SSL_CTRL_SET_SRP_GIVE_CLIENT_PWD_CB:
+         ctx->srp_ctx.srp_Mask |= SSL_kSRP;
+-        ctx->srp_ctx.SRP_give_srp_client_pwd_callback = (char *(*)(SSL *, void *))fp;
++        ctx->srp_ctx.SRP_give_srp_client_pwd_callback = __tzd_fncast(char *(*)(SSL *, void *), fp);
+         break;
+ #endif
+     case SSL_CTRL_SET_NOT_RESUMABLE_SESS_CB: {
+-        ctx->not_resumable_session_cb = (int (*)(SSL *, int))fp;
++        ctx->not_resumable_session_cb = __tzd_fncast(int (*)(SSL *, int), fp);
+     } break;
+     default:
+         return 0;

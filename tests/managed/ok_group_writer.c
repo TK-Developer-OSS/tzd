@@ -5,7 +5,7 @@
 
 struct page { char data[32]; int hits; };
 
-// @tzd group=filecache writer=cache_fill,cache_touch
+// @tzd group=filecache writer=cache_fill,cache_touch onetime=memset,memcpy
 static struct page cache;
 
 static void cache_fill(const char *s)

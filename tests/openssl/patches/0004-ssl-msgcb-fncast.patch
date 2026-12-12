@@ -1,0 +1,33 @@
+# TzD (task #61): SSL_set_msg_callback / SSL_CTX_set_msg_callback and the
+# QUIC channel's msg callback are stored from a generic function pointer;
+# __tzd_fncast checks at run time that the function was registered with
+# this interface, instead of a plain cast cc1tzd rejects (#22).  GCC builds
+# unchanged.  (The ASN.1 NULL marker change of the first version was rolled
+# back 2026-12-05, see tzos-rollback-plan.md.)
+diff -ru a/ssl/quic/quic_impl.c b/ssl/quic/quic_impl.c
+--- a/ssl/quic/quic_impl.c	2026-12-02 23:05:15.354257621 +0900
++++ b/ssl/quic/quic_impl.c	2026-12-02 23:05:15.378666578 +0900
+@@ -5067,7 +5067,7 @@
+ 
+     switch (cmd) {
+     case SSL_CTRL_SET_MSG_CALLBACK:
+-        ossl_quic_channel_set_msg_callback(ctx.qc->ch, (ossl_msg_cb)fp,
++        ossl_quic_channel_set_msg_callback(ctx.qc->ch, __tzd_fncast(ossl_msg_cb, fp),
+             &ctx.qc->obj.ssl);
+         /* This callback also needs to be set on the internal SSL object */
+         return ssl3_callback_ctrl(ctx.qc->tls, cmd, fp);
+diff -ru a/ssl/ssl_lib.c b/ssl/ssl_lib.c
+--- a/ssl/ssl_lib.c	2026-12-02 23:05:15.350959749 +0900
++++ b/ssl/ssl_lib.c	2026-12-02 23:05:15.374149520 +0900
+@@ -3210,9 +3210,9 @@
+ {
+     switch (cmd) {
+     case SSL_CTRL_SET_MSG_CALLBACK:
+-        ctx->msg_callback = (void (*)(int write_p, int version, int content_type,
++        ctx->msg_callback = __tzd_fncast(void (*)(int write_p, int version, int content_type,
+             const void *buf, size_t len, SSL *ssl,
+-            void *arg))(fp);
++            void *arg), fp);
+         return 1;
+ 
+     default:

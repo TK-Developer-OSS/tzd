@@ -29,9 +29,15 @@
    like an integer turned into a pointer: tzd_from_native's region bounds
    (要確認, task #42).  */
 #include <linux/kernel.h>
+#include <linux/init.h>
+#include <linux/smp.h>
+#include <linux/memblock.h>
+#include <linux/page-flags.h>
 #include <linux/types.h>
 #include <linux/irqflags.h>
 #include <linux/mm.h>
+#include <linux/fs.h>
+#include <linux/magic.h>
 #include <asm/sections.h>
 #include <asm/page.h>
 #include <asm/pgtable.h>
@@ -68,6 +74,10 @@ static bool kc2d_identity(void)
 	asm volatile("lea 0(%%rip), %0" : "=r"(rip));
 	return rip < __START_KERNEL_map;
 }
+
+/* In a function of this runtime that cc1tzd's code calls: the frame
+   pointer of that code (the kernel keeps frame pointers).  */
+#define kc2d_caller_fp() (*(const unsigned long *)__builtin_frame_address(0))
 
 static __always_inline tzd_ptr kc2d_obj(const char *s, unsigned long n)
 {
@@ -157,9 +167,9 @@ void __noreturn tzd_trap(const char *msg)
 
 /* An out-of-bounds access found by cc1tzd's check: the access and the
    object's bounds on COM1, then the trap.  */
-void __noreturn tzd_trap_bounds(const char *msg, const void *addr,
-				const void *base, unsigned long size,
-				unsigned long n)
+static void __noreturn kc2d_bounds_stop(const char *msg, const void *addr,
+					const void *base, unsigned long size,
+					unsigned long n)
 {
 	kc2d_serial_puts("\n[kc2d] access ");
 	kc2d_serial_hex((unsigned long)addr);
@@ -170,6 +180,18 @@ void __noreturn tzd_trap_bounds(const char *msg, const void *addr,
 	kc2d_serial_puts(" size ");
 	kc2d_serial_hex(size);
 	tzd_trap(msg);
+}
+
+/* The same from cc1tzd's code in a function that no group names: when
+   the object is a member with an open reach, say whose it is (the
+   function is not in the lists of that group).  */
+static void rc_hint(const char *b, unsigned long s);
+void __noreturn tzd_trap_bounds(const char *msg, const void *addr,
+				const void *base, unsigned long size,
+				unsigned long n)
+{
+	rc_hint(base, size);
+	kc2d_bounds_stop(msg, addr, base, size, n);
 }
 
 static void __noreturn kc2d_fail(const char *msg)
@@ -744,10 +766,28 @@ static __always_inline void sh_wipe_bytes(void *p, unsigned long n)
 	asm volatile("" : : "r"(p) : "memory");
 }
 
+static void kc2d_grp_wipe(const char *p, unsigned long n, const void *frame,
+			  unsigned long cfp);
+/* The ledger of the members' reach (task #143; below): its entries at
+   one time, and the most it takes (2^KC2D_REACH_BITS slots hold twice
+   that).  */
+#ifndef KC2D_REACH_LIMIT
+#define KC2D_REACH_LIMIT	163840UL
+#endif
+#ifndef KC2D_REACH_BITS
+#define KC2D_REACH_BITS		19
+#endif
+static unsigned long rc_n;
+static void rc_purge(const char *p, unsigned long n);
 void tzd_sh_wipe(void *p, unsigned long n)
 {
+	kc2d_grp_wipe(p, n, (char *)__builtin_frame_address(0) + 16,
+		      kc2d_caller_fp());
 	sh_wipe_bytes(p, n);
 	tzd_sh_clear(p, n);
+	/* The memory ends: so does the reach of the members in it.  */
+	if (n && !kc2d_identity() && unlikely(READ_ONCE(rc_n)))
+		rc_purge(p, n);
 }
 
 /* The bytes only: for memory that cannot have bounds entries (cc1tzd's
@@ -946,6 +986,1211 @@ tzd_ptr tzd_from_native(const void *a)
 	return p;
 }
 
+/* -------------------------------------------------------------- groups
+   (tasks #139 to #141; the user-space runtime: libc2d names.c, group.c)
+
+   A group names who may write its memory: `writer=` names always,
+   `onetime=` names only while a function that holds the group calls
+   them, for that one call.  A name is an id -- the address of the one
+   copy of its text in the kernel; a function is its address.
+
+   cc1tzd leaves
+     tzd_nm   { name, function, how, where }   the function has the name
+     tzd_gl   { group, name, kind }            the group lists the name
+     tzd_mem  { memory, group, 0 }             the memory belongs to the
+                                               group (`// @tzd memory=`)
+     tzd_grpd { address, group, size }         a variable of the group
+   The lists come from one unit (`// @tzd unit=groups`).
+
+   What a group owns here is found from the address written: a variable
+   in section tzd_grp, or a page whose owner the kernel's own records
+   name.  "pagecache": a page that holds the contents of a file (a folio
+   with a file's mapping; tmpfs too).  Not anonymous memory, not a slab,
+   not a page table.
+
+   Who called (the permission of a onetime function): a function that a
+   group names says so before each of its calls (tzd_grant_set) and the
+   callee takes it at its start (tzd_grant_take), as in user space.  The
+   calls being made are kept per stack: at the far end of a task's stack
+   while the code runs on it (a new stack is zeroed), per CPU on any
+   other stack (interrupts, exceptions).  */
+
+struct tzd_who {
+	const void *fn;
+	const char *name;
+	const struct tzd_who *by;
+};
+struct kc2d_nm { const char *name; const void *fn; unsigned long how; const char *where; };
+struct kc2d_gl { const char *group; const char *name; unsigned long kind; };
+struct kc2d_mem { const char *memory; const char *group; unsigned long z; };
+struct kc2d_grpd { const char *addr; const char *gid; unsigned long size; };
+
+extern const struct kc2d_nm __start_tzd_nm[] __attribute__((weak));
+extern const struct kc2d_nm __stop_tzd_nm[] __attribute__((weak));
+extern const struct kc2d_gl __start_tzd_gl[] __attribute__((weak));
+extern const struct kc2d_gl __stop_tzd_gl[] __attribute__((weak));
+extern const struct kc2d_mem __start_tzd_mem[] __attribute__((weak));
+extern const struct kc2d_mem __stop_tzd_mem[] __attribute__((weak));
+extern const struct kc2d_grpd __start_tzd_grpd[] __attribute__((weak));
+extern const struct kc2d_grpd __stop_tzd_grpd[] __attribute__((weak));
+
+/* Not zero once the tables are joined and a group exists: cc1tzd's code
+   tests it before it calls tzd_grp_store, tzd_grant_set, tzd_grant_take.  */
+unsigned long tzd_reach_on __ro_after_init;
+extern int tzd_groups_unit_mark;
+
+#define K_WRITER	1
+#define K_ONETIME	2
+/* A function of a header is one function per unit that uses it.  */
+#define GP_N		65536
+struct kc2d_pair {
+	const char *group;	/* NULL: free */
+	const void *fn;
+	unsigned long kind;
+};
+/* Joined once at the start, then read only: the kernel write-protects
+   them with its own read-only data.  */
+static struct kc2d_pair gp_tab[GP_N] __ro_after_init;
+static unsigned long gp_cnt __ro_after_init;
+
+/* The variables with a group (task #142), sorted by address.  They
+   stay in the sections the kernel gave them; cc1tzd lists them in
+   section tzd_grpd.  */
+#define GV_N		1024
+struct kc2d_gv {
+	unsigned long lo, hi;
+	const char *gid;
+};
+static struct kc2d_gv gv_tab[GV_N] __ro_after_init;
+static unsigned long gv_cnt __ro_after_init;
+
+/* The first variable with a byte in [LO, HI), or NULL.  */
+static const struct kc2d_gv *gv_find(unsigned long lo, unsigned long hi)
+{
+	unsigned long a = 0, b = gv_cnt;
+
+	if (!b || hi <= gv_tab[0].lo || lo >= gv_tab[b - 1].hi)
+		return NULL;
+	while (a < b) {
+		unsigned long m = a + (b - a) / 2;
+
+		if (gv_tab[m].hi <= lo)
+			a = m + 1;
+		else
+			b = m;
+	}
+	return a < gv_cnt && gv_tab[a].lo < hi ? &gv_tab[a] : NULL;
+}
+
+/* The slab caches with a group (task #142): `memory=slab:NAME`, all of
+   each object or the bytes [lo, hi) of each (`fields=`).  */
+#define GS_N		64
+struct kc2d_gslab {
+	const struct kmem_cache *cache;
+	unsigned long lo, hi;	/* in the object; hi 0: all of it */
+	const char *gid;
+};
+static struct kc2d_gslab gs_tab[GS_N] __ro_after_init;
+static unsigned long gs_cnt __ro_after_init;
+
+/* The first entry of gs_tab from FROM on that owns a byte of [LO, HI)
+   in the slab of FOLIO; *AT is the first such byte.  */
+static const struct kc2d_gslab *gs_find(const struct folio *folio,
+					unsigned long lo, unsigned long hi,
+					unsigned long from, unsigned long *at)
+{
+	const struct slab *slab = (const struct slab *)folio;
+	const struct kmem_cache *s = READ_ONCE(slab->slab_cache);
+	unsigned long i;
+
+	for (i = from; i < gs_cnt; i++) {
+		const struct kc2d_gslab *e = &gs_tab[i];
+		unsigned long base, size, k, k1, elo, ehi;
+
+		if (e->cache != s)
+			continue;
+		base = (unsigned long)folio_address(folio) + s->red_left_pad;
+		size = s->size;
+		if (hi <= base || !size)
+			continue;
+		if (lo < base)
+			lo = base;
+		elo = e->lo;
+		ehi = e->hi ? e->hi : s->object_size;
+		k = (lo - base) / size;
+		k1 = (hi - 1 - base) / size;
+		for (; k <= k1; k++) {
+			unsigned long a = base + k * size + elo;
+			unsigned long b = base + k * size + ehi;
+
+			if (a < hi && b > lo) {
+				*at = a > lo ? a : lo;
+				return e;
+			}
+		}
+	}
+	return NULL;
+}
+static const char *gid_pagecache __ro_after_init;
+/* The group of the page tables of processes (task #142): the pages
+   the kernel marks as page tables (the tables below the top one of a
+   process; the kernel's own tables carry no mark).  */
+static const char *gid_pagetable __ro_after_init;
+
+static unsigned long gp_hash(const void *a, const void *b)
+{
+	unsigned long x = (unsigned long)a * 0x9E3779B97F4A7C15ul;
+
+	x ^= (unsigned long)b + 0x7F4A7C15ul + (x << 6) + (x >> 2);
+	return (x * 0xC2B2AE3D27D4EB4Ful >> 17) & (GP_N - 1);
+}
+
+static void gp_add(const char *group, const void *fn, unsigned long kind)
+{
+	unsigned long i = gp_hash(group, fn);
+
+	for (; gp_tab[i].group; i = (i + 1) & (GP_N - 1))
+		if (gp_tab[i].group == group && gp_tab[i].fn == fn) {
+			gp_tab[i].kind |= kind;
+			return;
+		}
+	if (gp_cnt * 2 >= GP_N)
+		tzd_trap("kc2d: the table of groups is full\n");
+	gp_tab[i].group = group;
+	gp_tab[i].fn = fn;
+	gp_tab[i].kind = kind;
+	gp_cnt++;
+}
+
+static unsigned long gp_kind(const char *group, const void *fn)
+{
+	unsigned long i;
+
+	if (!fn || !group)
+		return 0;
+	for (i = gp_hash(group, fn); gp_tab[i].group; i = (i + 1) & (GP_N - 1))
+		if (gp_tab[i].group == group && gp_tab[i].fn == fn)
+			return gp_tab[i].kind;
+	return 0;
+}
+
+static void __noreturn gp_two_functions(const char *name)
+{
+	kc2d_serial_puts("\n[kc2d] the name ");
+	kc2d_serial_puts(name);
+	tzd_trap(" in a writer= or onetime= list is not unique: it is the name "
+		 "of more than one function, or a group name and the name of a "
+		 "function that was not given it.  Give the functions their own "
+		 "group names (// @tzd group=NAME on the function) and list "
+		 "those\n");
+}
+
+static int gp_streq(const char *a, const char *b)
+{
+	while (*a && *a == *b)
+		a++, b++;
+	return *a == *b;
+}
+
+/* The part of a slab cache a group owns (`memory=slab:NAME`): looked up
+   by the cache's name.  0: no cache of that name yet; with FINAL that
+   stops the kernel, as a cache merged with another does (its slabs
+   hold objects of other types too), and fields that end after the
+   object.  */
+static const struct kc2d_mem *gs_pend[GS_N] __initdata;
+static unsigned long gs_pend_cnt __initdata;
+static int __init gs_resolve(const struct kc2d_mem *r, int final)
+{
+	const struct kmem_cache *c, *found = NULL;
+
+	list_for_each_entry(c, &slab_caches, list)
+		if (c->name && gp_streq(c->name, r->memory + 5))
+			found = c;
+	if (!found) {
+		if (!final)
+			return 0;
+		kc2d_serial_puts("\n[kc2d] memory ");
+		kc2d_serial_puts(r->memory);
+		tzd_trap(": no slab cache of that name by the end of the "
+			 "initcalls of the devices, or it was merged into "
+			 "another (slab_nomerge)\n");
+	}
+	if (found->refcount != 1) {
+		kc2d_serial_puts("\n[kc2d] memory ");
+		kc2d_serial_puts(r->memory);
+		tzd_trap(": the cache is shared with objects of another "
+			 "type (slab_nomerge)\n");
+	}
+	if ((r->z >> 32) > found->object_size) {
+		kc2d_serial_puts("\n[kc2d] memory ");
+		kc2d_serial_puts(r->memory);
+		tzd_trap(": the fields end after the object\n");
+	}
+	if (gs_cnt == GS_N)
+		tzd_trap("kc2d: the table of the slab caches with a group "
+			 "is full\n");
+	gs_tab[gs_cnt].cache = found;
+	gs_tab[gs_cnt].lo = r->z & 0xffffffffUL;
+	gs_tab[gs_cnt].hi = r->z >> 32;
+	gs_tab[gs_cnt].gid = r->group;
+	/* The entry is whole before a reader can see it.  */
+	barrier();
+	WRITE_ONCE(gs_cnt, gs_cnt + 1);
+	return 1;
+}
+
+/* The caches an initcall makes (the sockets' inodes, a file system's):
+   looked for at the end of each level of initcalls; one still missing
+   at the end of the devices' level stops the kernel.  Until its level
+   has ended, the objects of such a cache are not guarded: only the
+   kernel's start-up code runs then.  */
+static void __init gs_later(int final)
+{
+	unsigned long i, k = 0;
+
+	for (i = 0; i < gs_pend_cnt; i++)
+		if (!gs_resolve(gs_pend[i], final))
+			gs_pend[k++] = gs_pend[i];
+	gs_pend_cnt = k;
+}
+static int __init gs_later_some(void)
+{
+	gs_later(0);
+	return 0;
+}
+static int __init gs_later_last(void)
+{
+	gs_later(1);
+	return 0;
+}
+core_initcall_sync(gs_later_some);
+postcore_initcall_sync(gs_later_some);
+arch_initcall_sync(gs_later_some);
+subsys_initcall_sync(gs_later_some);
+fs_initcall_sync(gs_later_some);
+device_initcall_sync(gs_later_last);
+
+/* The join, once, before the first user of a group runs (early
+   initcall: one CPU).  A listed name that is a function's own name names
+   one function in the whole kernel.  */
+static int __init kc2d_groups_init(void)
+{
+	const struct kc2d_nm *n, *m, *n0 = __start_tzd_nm, *n1 = __stop_tzd_nm;
+	const struct kc2d_gl *g, *g0 = __start_tzd_gl, *g1 = __stop_tzd_gl;
+	const struct kc2d_mem *r;
+	unsigned long names = 0, lists = 0;
+
+	/* The unit with the lists (tzd_groups.c) is part of the kernel.  */
+	if (!tzd_groups_unit_mark)
+		return 0;
+	if (!g0 || g0 >= g1)
+		return 0;
+	if (!n0)
+		n0 = n1 = NULL;
+	for (g = g0; g < g1; g++) {
+		const struct kc2d_nm *own = NULL;
+		int given = 0, own_given = 0;
+
+		if (!g->group || !g->name)
+			continue;
+		lists++;
+		for (n = n0; n < n1; n++) {
+			if (n->name != g->name || !n->fn)
+				continue;
+			if (n->how == 1) {
+				/* One definition compiled in several units (a
+				   function in a header) is one function.  */
+				if (own && own->fn != n->fn && own->where != n->where)
+					gp_two_functions(g->name);
+				own = n;
+			} else
+				given = 1;
+		}
+		if (own && given) {
+			for (m = n0; m < n1; m++)
+				if (m->name == g->name && m->how == 2 && m->fn == own->fn)
+					own_given = 1;
+			if (!own_given)
+				gp_two_functions(g->name);
+		}
+	}
+	/* A group name given to a function: the function is a writer of the
+	   group of that name.  */
+	for (n = n0; n < n1; n++)
+		if (n->name && n->fn) {
+			names++;
+			if (n->how == 2)
+				gp_add(n->name, n->fn, K_WRITER);
+		}
+	for (g = g0; g < g1; g++) {
+		if (!g->group || !g->name)
+			continue;
+		for (n = n0; n < n1; n++)
+			if (n->name == g->name && n->fn)
+				gp_add(g->group, n->fn, g->kind);
+	}
+	/* The memory the groups own.  A name this runtime does not know
+	   would leave its group without effect: stop.  */
+	if (__start_tzd_mem)
+		for (r = __start_tzd_mem; r < __stop_tzd_mem; r++) {
+			if (!r->memory || !r->group)
+				continue;
+			if (gp_streq(r->memory, "pagecache"))
+				gid_pagecache = r->group;
+			else if (gp_streq(r->memory, "pagetable"))
+				gid_pagetable = r->group;
+			else if (r->memory[0] == 's' && r->memory[1] == 'l' &&
+				 r->memory[2] == 'a' && r->memory[3] == 'b' &&
+				 r->memory[4] == ':') {
+				/* The cache of that name, if it exists by
+				   now (the caches of the start of the
+				   kernel); one made by an initcall is
+				   looked for again later (gs_later).  */
+				if (!gs_resolve(r, 0)) {
+					if (gs_pend_cnt == GS_N)
+						tzd_trap("kc2d: the table of the slab "
+							 "caches with a group is full\n");
+					gs_pend[gs_pend_cnt++] = r;
+				}
+			} else {
+				kc2d_serial_puts("\n[kc2d] memory ");
+				kc2d_serial_puts(r->memory);
+				tzd_trap(": the kernel runtime knows no memory of "
+					 "that name (// @tzd memory=)\n");
+			}
+		}
+	/* The variables the groups own, by address.  */
+	if (__start_tzd_grpd) {
+		const struct kc2d_grpd *d;
+		unsigned long i;
+
+		for (d = __start_tzd_grpd; d < __stop_tzd_grpd; d++) {
+			unsigned long lo = (unsigned long)d->addr;
+
+			if (!d->addr || !d->gid || !d->size)
+				continue;
+			for (i = gv_cnt; i > 0 && gv_tab[i - 1].lo > lo; i--)
+				;
+			/* One variable listed twice (a weak definition
+			   and the strong one are one address).  */
+			if (i > 0 && gv_tab[i - 1].lo == lo &&
+			    gv_tab[i - 1].hi == lo + d->size &&
+			    gv_tab[i - 1].gid == d->gid)
+				continue;
+			if (gv_cnt == GV_N)
+				tzd_trap("kc2d: the table of the variables "
+					 "with a group is full\n");
+			{
+				unsigned long k;
+
+				for (k = gv_cnt; k > i; k--) {
+					gv_tab[k].lo = gv_tab[k - 1].lo;
+					gv_tab[k].hi = gv_tab[k - 1].hi;
+					gv_tab[k].gid = gv_tab[k - 1].gid;
+				}
+			}
+			gv_tab[i].lo = lo;
+			gv_tab[i].hi = lo + d->size;
+			gv_tab[i].gid = d->gid;
+			gv_cnt++;
+		}
+		for (i = 1; i < gv_cnt; i++)
+			if (gv_tab[i].lo < gv_tab[i - 1].hi)
+				tzd_trap("kc2d: two variables with a group "
+					 "share bytes\n");
+	}
+	/* On the console of this runtime: the kernel's printk takes its
+	   arguments the way cc1tzd passes them, not the way this file does.  */
+	kc2d_serial_puts("[kc2d] groups: ");
+	kc2d_serial_dec(lists);
+	kc2d_serial_puts(" names in the lists, ");
+	kc2d_serial_dec(names);
+	kc2d_serial_puts(" names of functions, ");
+	kc2d_serial_dec(gp_cnt);
+	kc2d_serial_puts(" (group, function) pairs");
+	if (gid_pagecache)
+		kc2d_serial_puts("; the page cache has a group");
+	if (gid_pagetable)
+		kc2d_serial_puts("; the page tables of processes have a group");
+	if (gv_cnt) {
+		kc2d_serial_puts("; ");
+		kc2d_serial_dec(gv_cnt);
+		kc2d_serial_puts(" variables have a group");
+	}
+	if (gs_cnt) {
+		kc2d_serial_puts("; ");
+		kc2d_serial_dec(gs_cnt);
+		kc2d_serial_puts(" parts of slab caches have a group");
+	}
+	kc2d_serial_puts("; the reach of members is kept in a ledger of at most ");
+	kc2d_serial_dec(KC2D_REACH_LIMIT);
+	kc2d_serial_puts(" entries");
+	kc2d_serial_puts("\n");
+	WRITE_ONCE(tzd_reach_on, 1);
+	return 0;
+}
+early_initcall(kc2d_groups_init);
+
+/* The check of the groups from inside the kernel (tzd_selftest.c,
+   compiled by cc1tzd; `tzd_selftest=N` on the command line) is part of
+   every kernel: this reference brings the unit in.  */
+extern int tzd_selftest_unit_mark;
+const int *const kc2d_units[] __used = {
+	&tzd_groups_unit_mark, &tzd_selftest_unit_mark,
+};
+
+/* No chain of calls is that deep with every function onetime.  */
+#define GP_DEPTH_MAX	4096
+
+int tzd_holds(const char *gid, const struct tzd_who *who)
+{
+	unsigned long d;
+
+	for (d = 0; who && d < GP_DEPTH_MAX; who = who->by, d++) {
+		unsigned long k = gp_kind(gid, who->fn);
+
+		if (k & K_WRITER)
+			return 1;
+		if (!(k & K_ONETIME))
+			return 0;
+	}
+	return 0;
+}
+
+static void gp_put_list(const char *gid, unsigned long kind)
+{
+	const struct kc2d_gl *g;
+	int any = 0;
+
+	if (!__start_tzd_gl)
+		return;
+	for (g = __start_tzd_gl; g < __stop_tzd_gl; g++) {
+		if (g->group != gid || g->kind != kind || !g->name)
+			continue;
+		kc2d_serial_puts(any ? "," : (kind == K_WRITER ? " writer=" : " onetime="));
+		kc2d_serial_puts(g->name);
+		any = 1;
+	}
+}
+
+static void gp_put_names(const void *fn)
+{
+	const struct kc2d_nm *n;
+	int any = 0;
+
+	if (!fn || !__start_tzd_nm)
+		return;
+	for (n = __start_tzd_nm; n < __stop_tzd_nm; n++) {
+		if (n->fn != fn || !n->name)
+			continue;
+		kc2d_serial_puts(any ? "," : " [its names: ");
+		kc2d_serial_puts(n->name);
+		any = 1;
+	}
+	if (any)
+		kc2d_serial_puts("]");
+}
+
+/* Why WHO does not hold GID, for the message of a stop.  */
+static void gp_explain(const char *gid, const struct tzd_who *who)
+{
+	unsigned long d;
+
+	kc2d_serial_puts(" by ");
+	if (!who)
+		kc2d_serial_puts("a part of the runtime, which acts for no function");
+	else
+		for (d = 0; ; d++) {
+			kc2d_serial_puts(who->name ? who->name : "a function");
+			if (!(gp_kind(gid, who->fn) & K_ONETIME)) {
+				gp_put_names(who->fn);
+				kc2d_serial_puts(", which is not named by group ");
+				kc2d_serial_puts(gid);
+				break;
+			}
+			kc2d_serial_puts(" (onetime)");
+			if (!who->by || d >= GP_DEPTH_MAX) {
+				kc2d_serial_puts(", not called by a function that holds group ");
+				kc2d_serial_puts(gid);
+				break;
+			}
+			kc2d_serial_puts(", called by ");
+			who = who->by;
+		}
+	kc2d_serial_puts(" (");
+	kc2d_serial_puts(gid);
+	kc2d_serial_puts(":");
+	gp_put_list(gid, K_WRITER);
+	gp_put_list(gid, K_ONETIME);
+	kc2d_serial_puts(")\n");
+}
+
+/* ---- the calls being made, per stack ---- */
+
+#define NG	8
+/* The arguments passed on the stack lie between the caller's stack
+   pointer when it says so and the callee's frame; a call that passes
+   more than this in memory gives its callee nothing.  */
+#define GAP	512
+#define GS_MAGIC	0x747a646772616e74UL	/* "tzdgrant" */
+struct kc2d_grant {
+	const void *target;
+	const struct tzd_who *me;
+	unsigned long sp;	/* the caller's stack pointer then */
+	unsigned long cfa;	/* the caller's frame */
+	unsigned long fp;	/* the caller's frame pointer */
+	const void *fn;		/* the function in that frame (me->fn) */
+};
+struct kc2d_gslot {
+	unsigned long magic;
+	unsigned long busy;	/* being changed (an interrupt waits out) */
+	unsigned long n;
+	struct kc2d_grant g[NG];	/* by falling stack pointer */
+};
+static struct kc2d_gslot gs_cpu[NR_CPUS];
+
+/* The record of the calls of the stack that holds address SP: a task's
+   stack keeps it right above its end mark, where only a stack about to
+   overflow reaches.  Null: no record here (nothing is said or taken:
+   the callee holds nothing).  */
+static struct kc2d_gslot *gs_slot(unsigned long sp)
+{
+	unsigned long base = (unsigned long)task_stack_page(current);
+	struct kc2d_gslot *s;
+
+	if (base && sp - base < THREAD_SIZE) {
+		s = (struct kc2d_gslot *)(base + 64);
+		if (sp - base < 4096)
+			return NULL;	/* the stack is all but full */
+	} else
+		s = &gs_cpu[raw_smp_processor_id()];
+	if (s->magic != GS_MAGIC) {
+		s->n = 0;
+		s->busy = 0;
+		s->magic = GS_MAGIC;
+	}
+	return s;
+}
+
+noinline void tzd_grant_set(const void *target, const struct tzd_who *me,
+			    const void *frame)
+{
+	/* This function's frame starts at its caller's stack pointer.  */
+	unsigned long sp = (unsigned long)__builtin_frame_address(0) + 16;
+	struct kc2d_gslot *s = gs_slot(sp);
+	unsigned long n, i;
+
+	if (!s || s->busy)
+		return;
+	s->busy = 1;
+	n = s->n;
+	if (n > NG)
+		n = 0;
+	/* What was said at or below this stack pointer is over; so is what
+	   was said on another stack (the per-CPU record).  */
+	while (n && (s->g[n - 1].sp <= sp || s->g[n - 1].sp - sp > THREAD_SIZE))
+		n--;
+	if (n == NG) {
+		for (i = 1; i < NG; i++)
+			s->g[i - 1] = s->g[i];
+		n--;
+	}
+	s->g[n].target = target;
+	s->g[n].me = me;
+	s->g[n].sp = sp;
+	s->g[n].cfa = (unsigned long)frame;
+	/* The frame the call is made from: this function's caller.  */
+	s->g[n].fp = *(const unsigned long *)__builtin_frame_address(0);
+	s->g[n].fn = me ? me->fn : NULL;
+	s->n = n + 1;
+	s->busy = 0;
+}
+
+/* What was said for the call of FN that runs now, or NULL.  FRAME: the
+   frame of the code that takes.  FP_SAME: the frame pointer of that
+   code; FP_CALLER: the frame pointer of the function that called it.
+
+   What a function says before a call stays in the record when the
+   callee does not take it (the functions of this runtime take it only
+   when a group owns the memory).  The function that said it may have
+   returned since, and another function may stand at the same depth of
+   the stack: the place alone does not tell them apart.  So it counts
+   only when the frame it was said from is the very frame FN is called
+   from now (the same frame pointer; the kernel keeps frame pointers),
+   and the record of the function in that frame is as it was (it is
+   wiped when its function returns).  */
+static const struct tzd_who *kc2d_take(const void *fn, const void *frame,
+				       unsigned long fp_same,
+				       unsigned long fp_caller)
+{
+	unsigned long c = (unsigned long)frame;
+	struct kc2d_gslot *s = gs_slot(c);
+	const struct tzd_who *me = NULL;
+	unsigned long i, k;
+
+	if (!s || !s->n || s->n > NG || s->busy)
+		return NULL;
+	s->busy = 1;
+	for (i = s->n; i-- > 0; ) {
+		const struct kc2d_grant *g = &s->g[i];
+
+		if (g->target != fn || !g->fp || !g->me)
+			continue;
+		/* Compiled into the caller: the same frame.  Called: right
+		   below the caller's stack pointer, from that frame.  */
+		if (!(c == g->cfa && g->fp == fp_same) &&
+		    !(g->fp == fp_caller &&
+		      c <= g->sp + 16 && g->sp + 16 - c <= GAP + 16))
+			continue;
+		if (g->me->fn != g->fn)
+			continue;
+		me = g->me;
+		/* Taken: it was for one call.  */
+		for (k = i + 1; k < s->n; k++)
+			s->g[k - 1] = s->g[k];
+		s->n--;
+		break;
+	}
+	s->busy = 0;
+	return me;
+}
+
+/* cc1tzd's code, at the start of a function that a group names.  */
+noinline const struct tzd_who *tzd_grant_take(const void *fn, const void *frame)
+{
+	/* This function's caller is the code that takes: its frame pointer
+	   lies between this frame and the start of its own frame (FRAME).
+	   Anything else is not a frame pointer (code built without one):
+	   nothing is read through it and nothing is taken.  */
+	const unsigned long *own = __builtin_frame_address(0);
+	const unsigned long *f = (const unsigned long *)*own;
+
+	if (f <= own || (unsigned long)f > (unsigned long)frame - 16 ||
+	    ((unsigned long)f & 7))
+		return NULL;
+	return kc2d_take(fn, frame, (unsigned long)f, *f);
+}
+
+/* A function of this runtime (memcpy, memmove, memset, the wipe) uses
+   kc2d_take itself: FP_CALLER is its caller's frame pointer, which it
+   reads in its own frame (kc2d_caller_fp).  */
+
+/* ---- the reach of members, kept at run time (task #143) ---- */
+
+/* A member annotated `// @tzd member=ST.F group=G writer=N1 reach=LIMIT`
+   keeps its own bounds in every pointer, as in user space (libc2d
+   reach.c).  When a function that holds G forms the member's address,
+   cc1tzd calls tzd_reach_open: the ledger then says that the member at
+   that address may be passed, up to WIDE bytes from its start, by the
+   holders of G.  An access past the member fails its bounds check as
+   always and the failure comes here (tzd_bounds_fail; the checked
+   memcpy, memmove and memset of this runtime: kc2d_check_by).  It is
+   let through only when the pointer is the member's (same base, same
+   size), the access is inside the declared reach, and the function
+   doing it holds the group -- wherever the pointer went in between.
+
+   An explicit cast to another pointer type in a holder gives back the
+   bounds of the pointer the member's address was formed from
+   (tzd_reach_back): the way from a member back to its object.
+
+   An entry ends with its memory: the wipe at the end of a scope and at
+   the release of a slab object removes it (tzd_sh_wipe).  Memory that is
+   released without a wipe keeps its entries until the member is opened
+   again at that address (pages from the page allocator; the stack of a
+   task that ended inside a function).
+
+   The table has a fixed size: at most KC2D_REACH_LIMIT entries at one
+   time (163840 as in user space; set when the kernel is built), and the
+   kernel stops past it.  Nothing is opened before the lists of the
+   groups are joined (kc2d_groups_init): no function holds a group until
+   then, and a member that needs its reach earlier stops the start.  */
+#define RC_N	(1UL << KC2D_REACH_BITS)
+struct kc2d_reach {
+	const char *addr;	/* NULL: free */
+	unsigned long msize;	/* the member's own size */
+	unsigned long wide;	/* its reach from addr */
+	const char *ob;		/* bounds of the pointer it was formed from */
+	unsigned long os;
+	const char *gid;	/* the group: the address of its name */
+};
+static struct kc2d_reach rc_tab[RC_N];
+/* 0, or the CPU that changes or reads the table + 1.  Interrupts are
+   off meanwhile.  */
+static unsigned long rc_owner;
+
+static __always_inline unsigned long rc_lock(void)
+{
+	unsigned long fl = arch_local_irq_save();
+	unsigned long me = (unsigned long)raw_smp_processor_id() + 1;
+
+	BUILD_BUG_ON(KC2D_REACH_LIMIT * 2 > RC_N);
+	/* A non-maskable interrupt that came while this CPU had the table:
+	   it cannot wait for itself.  */
+	if (READ_ONCE(rc_owner) == me)
+		tzd_trap("kc2d: the ledger of the members' reach is needed "
+			 "while this CPU is changing it (a non-maskable "
+			 "interrupt)\n");
+	while (cmpxchg(&rc_owner, 0UL, me) != 0UL)
+		cpu_relax();
+	return fl;
+}
+
+static __always_inline void rc_unlock(unsigned long fl)
+{
+	WRITE_ONCE(rc_owner, 0UL);
+	arch_local_irq_restore(fl);
+}
+
+/* The members of one 64-byte piece of memory start at one slot: the
+   release of a range looks at its pieces only.  */
+static __always_inline unsigned long rc_slot(const char *a)
+{
+	return (((unsigned long)a >> 6) * 0x9E3779B97F4A7C15ul)
+	       >> (64 - KC2D_REACH_BITS);
+}
+
+static struct kc2d_reach *rc_find(const char *addr, unsigned long msize)
+{
+	unsigned long i = rc_slot(addr), k;
+
+	for (k = 0; k < RC_N && rc_tab[i].addr; i = (i + 1) & (RC_N - 1), k++)
+		if (rc_tab[i].addr == addr && rc_tab[i].msize == msize)
+			return &rc_tab[i];
+	return NULL;
+}
+
+static __always_inline void rc_copy(struct kc2d_reach *d,
+				    const struct kc2d_reach *s)
+{
+	d->addr = s->addr;
+	d->msize = s->msize;
+	d->wide = s->wide;
+	d->ob = s->ob;
+	d->os = s->os;
+	d->gid = s->gid;
+}
+
+/* Take the entry at slot I out; the entries after it that it stood in
+   the way of move up, so every entry stays reachable from its slot.  */
+static void rc_del(unsigned long i)
+{
+	unsigned long j = i, k;
+
+	for (;;) {
+		j = (j + 1) & (RC_N - 1);
+		if (!rc_tab[j].addr)
+			break;
+		k = rc_slot(rc_tab[j].addr);
+		if (i <= j ? (i < k && k <= j) : (i < k || k <= j))
+			continue;
+		rc_copy(&rc_tab[i], &rc_tab[j]);
+		i = j;
+	}
+	rc_tab[i].addr = NULL;
+	WRITE_ONCE(rc_n, rc_n - 1);
+}
+
+/* The memory [p, p+n) ends: no entry of a member in it stays.  */
+static noinline void rc_purge(const char *p, unsigned long n)
+{
+	const char *lo = p, *hi = p + n;
+	unsigned long g, i, k, fl;
+
+	fl = rc_lock();
+	if ((n >> 6) >= RC_N / 8) {
+		/* A large range: the whole table.  An entry that moves up
+		   into slot I is looked at there.  */
+		for (i = 0; i < RC_N && rc_n; ) {
+			const char *a = rc_tab[i].addr;
+
+			if (a && a >= lo && a < hi)
+				rc_del(i);
+			else
+				i++;
+		}
+	} else {
+		for (g = (unsigned long)lo >> 6;
+		     g <= ((unsigned long)hi - 1) >> 6 && rc_n; g++) {
+			i = rc_slot((const char *)(g << 6));
+			for (k = 0; k < RC_N && rc_tab[i].addr; k++) {
+				const char *a = rc_tab[i].addr;
+
+				if (a >= lo && a < hi)
+					rc_del(i);
+				else
+					i = (i + 1) & (RC_N - 1);
+			}
+		}
+	}
+	rc_unlock(fl);
+}
+
+void tzd_reach_open(const void *addr, unsigned long msize, unsigned long wide,
+		    const void *ob, unsigned long os, const char *gid,
+		    const struct tzd_who *who)
+{
+	const char *ca = addr, *cob = ob;
+	struct kc2d_reach *e;
+	unsigned long i, fl;
+
+	if (!addr || kc2d_identity())
+		return;
+	/* Not known, or not around the member: the member's reach.  */
+	if (!cob || ca < cob || (unsigned long)(ca - cob) > os ||
+	    os - (unsigned long)(ca - cob) < msize)
+		cob = ca, os = wide < msize ? msize : wide;
+	if (wide <= msize && cob == ca && os <= msize)
+		return;			/* nothing past the member */
+	/* Only a holder of the group opens the member (a onetime function
+	   forms the address like anyone when no holder called it).  */
+	if (!tzd_holds(gid, who))
+		return;
+	fl = rc_lock();
+	e = rc_find(ca, msize);
+	if (!e) {
+		if (rc_n >= KC2D_REACH_LIMIT) {
+			rc_unlock(fl);
+			tzd_trap("tzd: too many members with an open reach at "
+				 "one time (the limit is set when the kernel "
+				 "is built: TZD_REACH_LIMIT=N) (kc2d)\n");
+		}
+		for (i = rc_slot(ca); rc_tab[i].addr; i = (i + 1) & (RC_N - 1))
+			;
+		e = &rc_tab[i];
+		e->addr = ca;
+		e->msize = msize;
+		WRITE_ONCE(rc_n, rc_n + 1);
+	}
+	e->wide = wide;
+	e->ob = cob;
+	e->os = os;
+	e->gid = gid;
+	rc_unlock(fl);
+}
+
+/* The entries at this moment (tzd_selftest.c looks at it).  */
+unsigned long tzd_reach_count(void)
+{
+	return kc2d_identity() ? 0 : READ_ONCE(rc_n);
+}
+
+/* The entry of the pointer with bounds [B, B+S) into *E; 0: none.  */
+static int rc_get(const char *b, unsigned long s, struct kc2d_reach *e)
+{
+	struct kc2d_reach *p;
+	unsigned long fl;
+
+	if (!b || kc2d_identity() || !READ_ONCE(rc_n))
+		return 0;
+	fl = rc_lock();
+	p = rc_find(b, s);
+	if (p)
+		rc_copy(e, p);
+	rc_unlock(fl);
+	return p != NULL;
+}
+
+/* A bounds check of N bytes at A against [B, B+S) failed in WHO (null:
+   a function that no group names, or a part of this runtime).  Returns
+   only when the access is inside a member's open reach and WHO holds
+   its group.  */
+static noinline void rc_fail(const char *msg, const char *a, const char *b,
+			     unsigned long s, unsigned long n,
+			     const struct tzd_who *who)
+{
+	struct kc2d_reach e;
+	unsigned long off;
+
+	if (!rc_get(b, s, &e))
+		kc2d_bounds_stop(msg, a, b, s, n);
+	off = (unsigned long)(a - b);
+	if (a < b || off > e.wide || n > e.wide - off) {
+		/* Outside the reach too.  When the function does not hold
+		   the group, say so: its cast back to the object around the
+		   member gave it the member's bounds only.  */
+		if (!tzd_holds(e.gid, who)) {
+			kc2d_serial_puts("\n[kc2d] access outside a member "
+					 "with a declared reach (a cast back "
+					 "to the object around it is for "
+					 "group ");
+			kc2d_serial_puts(e.gid);
+			kc2d_serial_puts(")");
+			gp_explain(e.gid, who);
+		} else {
+			kc2d_serial_puts("\n[kc2d] access outside the declared "
+					 "reach of a member of group ");
+			kc2d_serial_puts(e.gid);
+			kc2d_serial_puts(" (the reach: ");
+			kc2d_serial_dec(e.wide);
+			kc2d_serial_puts(" bytes from the member's start)");
+		}
+		kc2d_bounds_stop(msg, a, b, s, n);
+	}
+	if (tzd_holds(e.gid, who))
+		return;
+	kc2d_serial_puts("\n[kc2d] access past a member with a declared "
+			 "reach of group ");
+	kc2d_serial_puts(e.gid);
+	gp_explain(e.gid, who);
+	kc2d_bounds_stop(msg, a, b, s, n);
+}
+
+static void rc_hint(const char *b, unsigned long s)
+{
+	struct kc2d_reach e;
+
+	if (!rc_get(b, s, &e))
+		return;
+	kc2d_serial_puts("\n[kc2d] the object is a member with a declared "
+			 "reach of group ");
+	kc2d_serial_puts(e.gid);
+	kc2d_serial_puts(": the function is not named by the group (");
+	kc2d_serial_puts(e.gid);
+	kc2d_serial_puts(":");
+	gp_put_list(e.gid, K_WRITER);
+	gp_put_list(e.gid, K_ONETIME);
+	kc2d_serial_puts(")");
+}
+
+void tzd_bounds_fail(const char *msg, const void *a, const void *b,
+		     unsigned long s, unsigned long n,
+		     const struct tzd_who *who)
+{
+	rc_fail(msg, a, b, s, n, who);
+}
+
+/* An explicit cast, in WHO, of a pointer at A with bounds [B, B+S) to
+   another pointer type.  When the pointer is a member's with an open
+   reach and WHO holds its group, the result has the bounds of the
+   pointer the member's address was formed from; else its own.  */
+struct tzd_abs {
+	void *a;
+	void *b;
+	unsigned long s;
+};
+struct tzd_abs tzd_reach_back(const void *a, const void *b, unsigned long s,
+			      const struct tzd_who *who)
+{
+	struct tzd_abs r;
+	struct kc2d_reach e;
+
+	r.a = (void *)a;
+	r.b = (void *)b;
+	r.s = s;
+	if (!rc_get(b, s, &e) || !tzd_holds(e.gid, who))
+		return r;
+	r.b = (void *)e.ob;
+	r.s = e.os;
+	return r;
+}
+
+/* ---- whose memory is at an address ---- */
+
+/* The slab that holds V, when slab caches have groups; or NULL.  */
+static const struct folio *kc2d_slab_folio(unsigned long v)
+{
+	unsigned long pfn;
+	const struct folio *folio;
+
+	if (!gs_cnt || v < PAGE_OFFSET)
+		return NULL;
+	pfn = (v - PAGE_OFFSET) >> PAGE_SHIFT;
+	if (pfn >= max_pfn || !pfn_valid(pfn))
+		return NULL;
+	folio = page_folio(pfn_to_page(pfn));
+	return page_has_type(&folio->page) && folio_test_slab(folio) ? folio : NULL;
+}
+
+/* The group that owns the memory at V, or NULL.  */
+static const char *kc2d_owner(unsigned long v)
+{
+	const struct kc2d_gv *e = gv_find(v, v + 1);
+
+	if (e)
+		return e->gid;
+	if ((gid_pagecache || gid_pagetable || gs_cnt) && v >= PAGE_OFFSET) {
+		unsigned long pfn = (v - PAGE_OFFSET) >> PAGE_SHIFT;
+		struct page *page;
+		struct folio *folio;
+		unsigned long m;
+
+		if (pfn >= max_pfn || !pfn_valid(pfn))
+			return NULL;
+		page = pfn_to_page(pfn);
+		folio = page_folio(page);
+		/* A slab, a page table, a free page of the buddy allocator:
+		   their records use the same words for other things.  */
+		if (page_has_type(&folio->page)) {
+			unsigned long at;
+			const struct kc2d_gslab *g;
+
+			if (gid_pagetable && PageTable(page))
+				return gid_pagetable;
+			if (!gs_cnt || !folio_test_slab(folio))
+				return NULL;
+			g = gs_find(folio, v, v + 1, 0, &at);
+			return g ? g->gid : NULL;
+		}
+		m = (unsigned long)READ_ONCE(folio->mapping);
+		/* No mapping: not in the page cache (not yet, or no more).
+		   The low bits: anonymous memory, a movable page.  */
+		if (!m || (m & PAGE_MAPPING_FLAGS))
+			return NULL;
+		{
+			/* A file of the anonymous inode has no pages of data
+			   of its own; a driver hangs the pages of its buffer
+			   on such a file's mapping to map them to a process
+			   (the ring buffer of perf).  Not the page cache.  */
+			const struct address_space *as = (const struct address_space *)m;
+			const struct inode *host = READ_ONCE(as->host);
+			const struct super_block *sb = host ? READ_ONCE(host->i_sb) : NULL;
+
+			if (sb && sb->s_magic == ANON_INODE_FS_MAGIC)
+				return NULL;
+		}
+		return gid_pagecache;
+	}
+	return NULL;
+}
+
+static void __noreturn kc2d_grp_fail(const char *gid, unsigned long v,
+				     const struct tzd_who *who)
+{
+	kc2d_serial_puts("\n[kc2d] write to memory of group ");
+	kc2d_serial_puts(gid);
+	if (gv_find(v, v + 1))
+		kc2d_serial_puts(" (a variable)");
+	else if (kc2d_slab_folio(v))
+		kc2d_serial_puts(" (an object of a slab cache)");
+	else if (gid == gid_pagetable)
+		kc2d_serial_puts(" (a page table)");
+	else if (gid == gid_pagecache)
+		kc2d_serial_puts(" (a page of the page cache)");
+	kc2d_serial_puts(" at ");
+	kc2d_serial_hex(v);
+	gp_explain(gid, who);
+	tzd_trap("tzd: write to memory of a group by a function that does "
+		 "not hold the group (kc2d)\n");
+}
+
+/* A store at ADDR by WHO (cc1tzd: a store through a pointer, a memory
+   output of an inline assembly, a pointer handed to assembly).  */
+void tzd_grp_store(const void *addr, const struct tzd_who *who)
+{
+	const char *gid = kc2d_owner((unsigned long)addr);
+
+	if (gid && !tzd_holds(gid, who))
+		kc2d_grp_fail(gid, (unsigned long)addr, who);
+}
+
+/* The N bytes at D are written by the function of this runtime that
+   ME names (memcpy, memmove, memset): every page of the range.  The
+   permission of the call is taken only when a group owns some of it.  */
+static __always_inline void kc2d_grp_span(const char *d, unsigned long n,
+					  struct tzd_who *me, const void *frame,
+					  unsigned long cfp, unsigned long taken)
+{
+	unsigned long v = (unsigned long)d, end = v + n;
+
+	if (!READ_ONCE(tzd_reach_on) || !n || (long)v >= 0)
+		return;
+	/* The variables with a byte in the range.  */
+	{
+		const struct kc2d_gv *e = gv_find(v, end);
+
+		for (; e && e < gv_tab + gv_cnt && e->lo < end; e++) {
+			if (!taken) {
+				me->by = kc2d_take(me->fn, frame, 0, cfp);
+				taken = 1;
+			}
+			if (!tzd_holds(e->gid, me))
+				kc2d_grp_fail(e->gid, v > e->lo ? v : e->lo, me);
+		}
+	}
+	for (;;) {
+		unsigned long pe = (v | (PAGE_SIZE - 1)) + 1;
+		unsigned long he = !pe || pe > end ? end : pe;
+		const struct folio *sf = kc2d_slab_folio(v);
+
+		if (sf) {
+			/* Every part of the objects in [v, he) that a
+			   group owns.  */
+			const struct kc2d_gslab *g;
+			unsigned long from = 0, at = 0;
+
+			while ((g = gs_find(sf, v, he, from, &at))) {
+				if (!taken) {
+					me->by = kc2d_take(me->fn, frame, 0, cfp);
+					taken = 1;
+				}
+				if (!tzd_holds(g->gid, me))
+					kc2d_grp_fail(g->gid, at, me);
+				from = (unsigned long)(g - gs_tab) + 1;
+			}
+		} else {
+			const char *gid = kc2d_owner(v);
+
+			if (gid) {
+				if (!taken) {
+					me->by = kc2d_take(me->fn, frame, 0, cfp);
+					taken = 1;
+				}
+				if (!tzd_holds(gid, me))
+					kc2d_grp_fail(gid, v, me);
+			}
+		}
+		v = pe;
+		if (v >= end || !v)
+			break;
+	}
+}
+
+static __always_inline void kc2d_grp_range(const char *d, unsigned long n,
+					   struct tzd_who *me, const void *frame,
+					   unsigned long cfp)
+{
+	kc2d_grp_span(d, n, me, frame, cfp, 0);
+}
+
+/* A store of N bytes at ADDR by WHO (cc1tzd: an assignment wider than a
+   word, a copy): every byte of it.  WHO is the storing function's own
+   record: nothing to take.  */
+void tzd_grp_store_range(const void *addr, unsigned long n,
+			 const struct tzd_who *who)
+{
+	kc2d_grp_span(addr, n, (struct tzd_who *)who, NULL, 0, 1);
+}
+
+/* The names of this runtime's own functions that a group may list.  */
+#define KC2D_NM(fn, pub) \
+	__attribute__((weak, visibility("hidden"))) \
+	const char __tzd_nm_##pub[] = #pub; \
+	static const char kc2d_loc_##pub[] = "kc2d.c:" #pub; \
+	static const struct kc2d_nm kc2d_nmrec_##pub \
+	__attribute__((section("tzd_nm"), used, aligned(8))) = \
+		{ __tzd_nm_##pub, (const void *)fn, 1, kc2d_loc_##pub }
+
+/* The same for a name with '_' in it: SYM is the name the way cc1tzd
+   spells it in the symbol ('_' doubled).  */
+#define KC2D_NM2(fn, pub, sym) \
+	__attribute__((weak, visibility("hidden"))) \
+	const char __tzd_nm_##sym[] = #pub; \
+	static const char kc2d_loc_##pub[] = "kc2d.c:" #pub; \
+	static const struct kc2d_nm kc2d_nmrec_##pub \
+	__attribute__((section("tzd_nm"), used, aligned(8))) = \
+		{ __tzd_nm_##sym, (const void *)fn, 1, kc2d_loc_##pub }
+
+/* The wipe of memory at its release (cc1tzd: __tzd_wipe (p, n)) is a
+   write by this runtime's function, under the name tzd_wipe.  */
+KC2D_NM2(tzd_sh_wipe, tzd_wipe, tzd__wipe);
+static noinline void kc2d_grp_wipe(const char *p, unsigned long n,
+				   const void *frame, unsigned long cfp)
+{
+	struct tzd_who me = { (const void *)tzd_sh_wipe, "tzd_wipe", NULL };
+
+	kc2d_grp_range(p, n, &me, frame, cfp);
+}
+
 /* ----------------------------------------------------- checked mem/str */
 
 static __always_inline void kc2d_check(tzd_ptr p, unsigned long n)
@@ -968,6 +2213,29 @@ static __always_inline void kc2d_check(tzd_ptr p, unsigned long n)
 	}
 }
 
+/* The same for a function of this runtime that a group may list (ME:
+   memcpy, memmove, memset): past a member with an open reach the access
+   goes through when the group lists it as onetime and a holder made the
+   call.  The permission of the call is taken once (*TAKEN).  */
+static __always_inline void kc2d_check_by(tzd_ptr p, unsigned long n,
+					  struct tzd_who *me, const void *frame,
+					  unsigned long cfp, unsigned long *taken)
+{
+	if (!n)
+		return;
+	if (!p.base)
+		kc2d_fail("tzd: null pointer access (kc2d)\n");
+	if (p.addr < p.base || (unsigned long)(p.addr - p.base) > p.size ||
+	    n > p.size - (unsigned long)(p.addr - p.base)) {
+		if (!*taken && !kc2d_identity() && READ_ONCE(rc_n)) {
+			me->by = kc2d_take(me->fn, frame, 0, cfp);
+			*taken = 1;
+		}
+		rc_fail("tzd: out-of-bounds pointer access (kc2d)\n",
+			p.addr, p.base, p.size, n, me);
+	}
+}
+
 /* Bytes from p.addr to the end of its bounds.  */
 static __always_inline unsigned long kc2d_room(tzd_ptr p)
 {
@@ -982,10 +2250,23 @@ extern void *__memcpy(void *, const void *, size_t);
 extern void *__memmove(void *, const void *, size_t);
 extern void *__memset(void *, int, size_t);
 
+tzd_ptr tzd_memcpy(tzd_ptr d, tzd_ptr s, unsigned long n);
+tzd_ptr tzd_memmove(tzd_ptr d, tzd_ptr s, unsigned long n);
+tzd_ptr tzd_memset(tzd_ptr d, int c, unsigned long n);
+KC2D_NM(tzd_memcpy, memcpy);
+KC2D_NM(tzd_memmove, memmove);
+KC2D_NM(tzd_memset, memset);
+
 tzd_ptr tzd_memcpy(tzd_ptr d, tzd_ptr s, unsigned long n)
 {
-	kc2d_check(d, n);
-	kc2d_check(s, n);
+	struct tzd_who me = { (const void *)tzd_memcpy, "memcpy", NULL };
+	const void *frame = (char *)__builtin_frame_address(0) + 16;
+	unsigned long cfp = kc2d_caller_fp();
+	unsigned long taken = 0;
+
+	kc2d_check_by(d, n, &me, frame, cfp, &taken);
+	kc2d_check_by(s, n, &me, frame, cfp, &taken);
+	kc2d_grp_span(d.addr, n, &me, frame, cfp, taken);
 	if (n) {
 		__memcpy(d.addr, s.addr, n);
 		tzd_sh_copy(d.addr, s.addr, n);
@@ -995,8 +2276,14 @@ tzd_ptr tzd_memcpy(tzd_ptr d, tzd_ptr s, unsigned long n)
 
 tzd_ptr tzd_memmove(tzd_ptr d, tzd_ptr s, unsigned long n)
 {
-	kc2d_check(d, n);
-	kc2d_check(s, n);
+	struct tzd_who me = { (const void *)tzd_memmove, "memmove", NULL };
+	const void *frame = (char *)__builtin_frame_address(0) + 16;
+	unsigned long cfp = kc2d_caller_fp();
+	unsigned long taken = 0;
+
+	kc2d_check_by(d, n, &me, frame, cfp, &taken);
+	kc2d_check_by(s, n, &me, frame, cfp, &taken);
+	kc2d_grp_span(d.addr, n, &me, frame, cfp, taken);
 	if (n) {
 		tzd_sh_copy(d.addr, s.addr, n);
 		__memmove(d.addr, s.addr, n);
@@ -1006,7 +2293,13 @@ tzd_ptr tzd_memmove(tzd_ptr d, tzd_ptr s, unsigned long n)
 
 tzd_ptr tzd_memset(tzd_ptr d, int c, unsigned long n)
 {
-	kc2d_check(d, n);
+	struct tzd_who me = { (const void *)tzd_memset, "memset", NULL };
+	const void *frame = (char *)__builtin_frame_address(0) + 16;
+	unsigned long cfp = kc2d_caller_fp();
+	unsigned long taken = 0;
+
+	kc2d_check_by(d, n, &me, frame, cfp, &taken);
+	kc2d_grp_span(d.addr, n, &me, frame, cfp, taken);
 	if (n) {
 		__memset(d.addr, c, n);
 		tzd_sh_clear(d.addr, n);

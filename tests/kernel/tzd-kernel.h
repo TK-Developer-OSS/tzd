@@ -19,3 +19,10 @@
        unwind_next_frame         READ_ONCE_TASK_STACK of the next frame pointer
      (arch/x86/kernel/unwind_frame.c)  */
 #pragma tzd stack_reader __read_once_word_nocheck update_stack_state unwind_next_frame
+
+/* - write groups (tasks #123, #139 to #141): the memory the kernel's
+     groups own and who may write it, in tzd-kernel-groups.h.  Every
+     unit reads the lists (a function a group names keeps a record of
+     who called it); the tables of the lists themselves come from one
+     unit, kc2d/tzd_groups.c.  */
+#include "tzd-kernel-groups.h"

@@ -26,6 +26,7 @@ struct sink {
     size_t len;         /* bytes produced so far */
 };
 
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 static void put(struct sink *o, char c)
 {
     if (o->buf && o->len + 1 < o->cap)
@@ -33,6 +34,7 @@ static void put(struct sink *o, char c)
     o->len++;
 }
 
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 static void put_n(struct sink *o, char c, int n)
 {
     while (n-- > 0)
@@ -41,6 +43,7 @@ static void put_n(struct sink *o, char c, int n)
 
 enum { F_MINUS = 1, F_PLUS = 2, F_SPACE = 4, F_HASH = 8, F_ZERO = 16 };
 
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 static void put_int(struct sink *o, unsigned long long v, int neg, int base,
                     int upper, int flags, int width, int prec)
 {
@@ -84,6 +87,7 @@ static void put_int(struct sink *o, unsigned long long v, int neg, int base,
         put_n(o, ' ', pad);
 }
 
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 static void put_str(struct sink *o, const char *s, int flags, int width,
                     int prec)
 {
@@ -101,6 +105,7 @@ static void put_str(struct sink *o, const char *s, int flags, int width,
 }
 
 /* One floating-point conversion through the host snprintf.  */
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 static void put_fp(struct sink *o, char conv, int flags, int width, int prec,
                    int is_long, va_list *ap)
 {
@@ -154,6 +159,7 @@ static void put_fp(struct sink *o, char conv, int flags, int width, int prec,
         put(o, tmp[i]);
 }
 
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 static void fmt_core(struct sink *o, const char *fmt, va_list *ap)
 {
     for (size_t i = 0; fmt[i]; i++) {
@@ -288,6 +294,7 @@ static void fmt_core(struct sink *o, const char *fmt, va_list *ap)
     }
 }
 
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 static int done(struct sink *o)
 {
     if (o->buf && o->cap > 0)
@@ -297,6 +304,7 @@ static int done(struct sink *o)
     return (int) o->len;
 }
 
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 int tzd_vsnprintf(char *buf, size_t n, const char *fmt, va_list ap)
 {
     struct sink o = { n ? buf : 0, n, 0 };
@@ -307,6 +315,7 @@ int tzd_vsnprintf(char *buf, size_t n, const char *fmt, va_list ap)
     return done(&o);
 }
 
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 int tzd_snprintf(char *buf, size_t n, const char *fmt, ...)
 {
     va_list ap;
@@ -318,6 +327,7 @@ int tzd_snprintf(char *buf, size_t n, const char *fmt, ...)
 
 /* sprintf: no length is given, so the destination's own bounds are the
    limit: the first byte past it traps.  */
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 int tzd_vsprintf(char *buf, const char *fmt, va_list ap)
 {
     struct sink o = { buf, (size_t) -1, 0 };
@@ -328,6 +338,7 @@ int tzd_vsprintf(char *buf, const char *fmt, va_list ap)
     return done(&o);
 }
 
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 int tzd_sprintf(char *buf, const char *fmt, ...)
 {
     va_list ap;
@@ -338,6 +349,7 @@ int tzd_sprintf(char *buf, const char *fmt, ...)
 }
 
 /* FILE output: format into a buffer, then the host stream writes it.  */
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 int tzd_vfprintf(FILE *f, const char *fmt, va_list ap)
 {
     char small[512];
@@ -356,6 +368,7 @@ int tzd_vfprintf(FILE *f, const char *fmt, va_list ap)
     return w == (size_t) n ? n : -1;
 }
 
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 int tzd_fprintf(FILE *f, const char *fmt, ...)
 {
     va_list ap;
@@ -367,11 +380,13 @@ int tzd_fprintf(FILE *f, const char *fmt, ...)
 
 /* printf/vprintf of the host program (glibc's stdout).  The --nolibc
    printf is tzd_printf in src/stdio.c.  */
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 int tzd_vprintf_stdio(const char *fmt, va_list ap)
 {
     return tzd_vfprintf(stdout, fmt, ap);
 }
 
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 int tzd_printf_stdio(const char *fmt, ...)
 {
     va_list ap;
@@ -382,6 +397,7 @@ int tzd_printf_stdio(const char *fmt, ...)
 }
 
 /* asprintf/vasprintf: the string in a libc2d block (free knows it).  */
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 int tzd_vasprintf(char **out, const char *fmt, va_list ap)
 {
     va_list aq;
@@ -398,6 +414,7 @@ int tzd_vasprintf(char **out, const char *fmt, va_list ap)
     return n;
 }
 
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 int tzd_asprintf(char **out, const char *fmt, ...)
 {
     va_list ap;
@@ -409,6 +426,7 @@ int tzd_asprintf(char **out, const char *fmt, ...)
 
 /* dprintf/vdprintf: format, then write(2) to the descriptor.  */
 
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 int tzd_vdprintf(int fd, const char *fmt, va_list ap)
 {
     char *s;
@@ -426,6 +444,7 @@ int tzd_vdprintf(int fd, const char *fmt, va_list ap)
     return done_n == (size_t) n ? n : -1;
 }
 
+// @tzd group=snprintf,vsnprintf,sprintf,vsprintf,fprintf,vfprintf,printf,vprintf,asprintf,vasprintf,dprintf,vdprintf
 int tzd_dprintf(int fd, const char *fmt, ...)
 {
     va_list ap;

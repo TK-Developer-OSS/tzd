@@ -55,8 +55,33 @@ for x in a:
     out.append(x)
 open(sys.argv[2], "w").write("\n".join(out + ["-DKBUILD_MODNAME=\"kc2d\"", "-D__KBUILD_MODNAME=kmod_kc2d"]) + "\n")
 PY
-(cd "$B" && xargs -d '\n' -a kc2d.args "$G/xgcc" -B"$G/" -o kc2d.o "$T/kc2d/kc2d.c") >>"$L" 2>&1 \
+# -fno-tree-loop-distribute-patterns: GCC must not turn a loop of kc2d
+# into a call of strlen/memset/...: the kernel's C functions take records.
+# TZD_REACH_LIMIT=N: the most members with an open reach at one time
+# (task #143; default 163840 as in user space).  kc2d's ledger is a table
+# of fixed size with at least twice as many slots.
+RL=()
+if [ -n "$TZD_REACH_LIMIT" ]; then
+  case $TZD_REACH_LIMIT in *[!0-9]*|0*) echo "TZD_REACH_LIMIT: a number, not '$TZD_REACH_LIMIT'"; exit 1;; esac
+  rb=1; while [ $((1 << rb)) -lt $((TZD_REACH_LIMIT * 2)) ]; do rb=$((rb + 1)); done
+  RL=(-DKC2D_REACH_LIMIT="${TZD_REACH_LIMIT}UL" -DKC2D_REACH_BITS=$rb)
+fi
+(cd "$B" && xargs -d '\n' -a kc2d.args "$G/xgcc" -B"$G/" -fno-tree-loop-distribute-patterns "${RL[@]}" \
+  -o kc2d.o "$T/kc2d/kc2d.c") >>"$L" 2>&1 \
   || { tail -c 4000 "$L"; exit 1; }
+# kc2d.o may use only: data and pointer-free functions named in
+# kc2d/kc2d.syms, assembly functions (native.list), the bounds of the
+# runtime's own sections.  Anything else stops the build.
+bad=$(nm -u "$B/kc2d.o" | awk '{print $2}' | grep -v -E '^__(start|stop)_tzd_' \
+  | grep -v -x -F -f <(grep -h -v -E '^(#|$)' "$T/kc2d/kc2d.syms" "$T/native.list") || true)
+[ -z "$bad" ] || { echo "kc2d.o uses kernel symbols outside kc2d.syms and native.list:" $bad; exit 1; }
+# The lists of the groups (task #139) and the check of the groups from
+# inside the kernel (tzd_selftest=N): compiled by cc1tzd in kernel mode
+# with the same flags (tzd-kernel.h has the annotations).
+for u in tzd_groups tzd_selftest; do
+  (cd "$B" && xargs -d '\n' -a kc2d.args "$CC" -o $u.o "$T/kc2d/$u.c") >>"$L" 2>&1 \
+    || { tail -c 4000 "$L"; exit 1; }
+done
 # kc2d.a = the runtime + the sizes of symbols without a TzD definition
 # and the stubs of missing.list (tzd_sizes.py; empty until vmlinux.o exists).
 # Always from empty: values from an earlier run would be linked into
@@ -64,7 +89,7 @@ PY
 : >"$B/tzd_sizes.S"
 pack() {
   "$G/xgcc" -B"$G/" -c -o "$B/tzd_sizes.o" "$B/tzd_sizes.S"
-  rm -f "$B/kc2d.a"; ar rcs "$B/kc2d.a" "$B/kc2d.o" "$B/tzd_sizes.o"
+  rm -f "$B/kc2d.a"; ar rcs "$B/kc2d.a" "$B/kc2d.o" "$B/tzd_sizes.o" "$B/tzd_groups.o" "$B/tzd_selftest.o"
 }
 # kmake <target>: the first two links make only vmlinux (sizes still 0 or
 # being measured); only the last one makes bzImage, so the bzImage on disk
@@ -105,4 +130,33 @@ if [ -n "$missing" ]; then
   echo "native.list is missing (regenerate with tests/kernel/gen_native_list.sh):"; echo "$missing"; exit 1
 fi
 [ $rc = 0 ] || { head -60 "$L.err"; echo "(errors: $L.err)"; exit 1; }
+# The search for missing writers (task #144), when the kernel has the
+# flow records (TZD_KERNEL_FLOW=1): bin/tzd-flow lists the functions that
+# store into the memory of a group and that the group does not name
+# (they would stop the kernel when they run), and the build stops when
+# the search could not follow a pointer to a group's memory -- a member
+# with no type that the group does not state (// @tzd kept=TYPE.FIELD
+# group=G in tzd-kernel-groups.h).  The report: $B/tzd-flow.report.
+if [ -n "$TZD_KERNEL_FLOW" ] && [ -f "$B/vmlinux.o" ]; then
+  # Every C object of the kernel that defines a function has the flow
+  # records.  One compiled without TZD_KERNEL_FLOW (an object kept from
+  # an earlier build) has none, and the search would miss its functions
+  # without a word.
+  noflow=$(cd "$B" && { ar t vmlinux.a; ar t lib/lib.a | sed 's|^|lib/|'; ar t arch/x86/lib/lib.a | sed 's|^|arch/x86/lib/|'; } | sort -u |
+    while read -r o; do
+      c="$(dirname "$o")/.$(basename "$o").cmd"
+      [ -f "$o" ] && [ -f "$c" ] || continue
+      head -1 "$c" | grep -qE '\.c *(;.*)?$' || continue
+      readelf -SW "$o" | grep -q tzd_flow && continue
+      [ "$(nm "$o" | grep -c ' [Tt] ')" = 0 ] || echo "$o"
+    done)
+  if [ -n "$noflow" ]; then
+    echo "tzd-flow: these objects have no flow records (compiled without TZD_KERNEL_FLOW=1); remove them and build again:"
+    echo "$noflow"; exit 1
+  fi
+  frc=0
+  (ulimit -v 6000000; python3 -I "$R/bin/tzd-flow" --strict --all "$B/vmlinux.o") >"$B/tzd-flow.report" 2>&1 || frc=$?
+  head -c 20000 "$B/tzd-flow.report"
+  [ $frc = 0 ] || { echo "tzd-flow: the search could not follow, or failed (rc=$frc; $B/tzd-flow.report)"; exit 1; }
+fi
 echo "kernel: $B/arch/x86/boot/bzImage"

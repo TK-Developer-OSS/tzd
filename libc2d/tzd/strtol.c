@@ -4,6 +4,7 @@
 #include <c2d_rt.h>
 
 /* Digit value in base 36, or 99.  */
+// @tzd group=strtol,strtoul
 static unsigned digit_value(int c)
 {
     if (c >= '0' && c <= '9')
@@ -18,6 +19,7 @@ static unsigned digit_value(int c)
 /* Common part of strtol/strtoul (ISO C 7.22.1.4).  Parses into *mag with
    saturation at lim; returns the index after the number, or 0 when there
    is no number (endptr then gets the start of the string).  */
+// @tzd group=strtol,strtoul
 static size_t parse_num(const char *s, int base, unsigned long lim_pos,
                         unsigned long lim_neg, unsigned long *mag, int *neg,
                         int *over)
@@ -67,6 +69,7 @@ static size_t parse_num(const char *s, int base, unsigned long lim_pos,
     return i;
 }
 
+// @tzd group=strtol
 long tzd_strtol(const char *s, char **endptr, int base)
 {
     unsigned long mag;
@@ -78,6 +81,7 @@ long tzd_strtol(const char *s, char **endptr, int base)
     return neg ? (long) (0 - mag) : (long) mag;
 }
 
+// @tzd group=strtoul
 unsigned long tzd_strtoul(const char *s, char **endptr, int base)
 {
     unsigned long mag;

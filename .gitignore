@@ -2,3 +2,8 @@ work/
 libc2d/build/
 *.o
 *.a
+tests/cve/net_sock_probe
+tests/cve/cve_2026_98432_probe
+tests/cve/mptcp_probe
+tests/cve/raw_ihl_oob_probe
+__pycache__/

@@ -3,6 +3,7 @@
    and release bounds.  */
 #include <c2d_rt.h>
 
+// @tzd group=abs
 int tzd_abs(int n)
 {
     if (n == -2147483647 - 1)
@@ -13,6 +14,7 @@ int tzd_abs(int n)
 /* atoi: optional spaces, sign, decimal digits.  An unterminated string
    traps at the first byte past it.  Overflow traps instead of being
    undefined.  */
+// @tzd group=atoi
 int tzd_atoi(const char *s)
 {
     size_t i = 0;
@@ -33,6 +35,7 @@ int tzd_atoi(const char *s)
     return (int) (neg ? -v : v);
 }
 
+// @tzd group=labs
 long tzd_labs(long n)
 {
     if (n == -9223372036854775807L - 1)
@@ -41,6 +44,7 @@ long tzd_labs(long n)
 }
 
 /* atol: as atoi, for long.  */
+// @tzd group=atol
 long tzd_atol(const char *s)
 {
     size_t i = 0;

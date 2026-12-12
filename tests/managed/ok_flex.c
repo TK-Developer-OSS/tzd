@@ -2,6 +2,8 @@
 
 /* Trailing-array idiom (Apache pools/tables use `char data[1]`): the last
    member may reach the end of the enclosing allocation.  */
+/* [1] is also a plain one-element array, so the annotation names it.  */
+// @tzd member=blk.data group=g writer=main onetime=printf reach=alloc
 struct blk {
     int n;
     char data[1];

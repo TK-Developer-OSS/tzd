@@ -39,6 +39,7 @@
    asm statements.  GNU attributes: hints are skipped, mode is applied,
    the rest is an error (task #26).  */
 
+#define INCLUDE_FUNCTIONAL
 #include "config.h"
 #include "system.h"
 #include "coretypes.h"
@@ -245,6 +246,26 @@ static const char *const attr_passthrough[] = {
    it), taken by the declaration they belong to.  */
 static GTY(()) tree attr_decl_list;
 static location_t attr_decl_loc;
+extern bool tzd_flow_on_p (void);
+
+/* TzD's own name of plain `malloc` on the pending list, and the list
+   without it: where `malloc` says nothing (a typedef, a member, a
+   place no declaration takes it) it is dropped as it always was.  */
+static tree
+new_memory_id (void)
+{
+  return get_identifier ("tzd_new_memory");
+}
+
+static void
+drop_new_memory (tree *list)
+{
+  for (tree *pa = list; *pa;)
+    if (TREE_PURPOSE (*pa) == new_memory_id ())
+      *pa = TREE_CHAIN (*pa);
+    else
+      pa = &TREE_CHAIN (*pa);
+}
 
 /* Pending cleanup (fn) attribute: the function, taken by the variable
    declaration it belongs to.  */
@@ -429,10 +450,31 @@ parse_attribute_list (bool mode_ok)
 	    }
 	  continue;
 	}
+      /* Plain `malloc`: the search for writers wants to know (the
+	 function's result is new memory); GCC's optimizers are not told.
+	 It goes with the declaration as the pass-through attributes do,
+	 under TzD's own name (tzd-decl.cc).  */
+      if (strcmp (name, "malloc") == 0 && !is_p ("(") && tzd_flow_on_p ())
+	{
+	  attr_decl_list = chainon (attr_decl_list,
+				    build_tree_list (new_memory_id (),
+						     NULL_TREE));
+	  attr_decl_loc = al;
+	  continue;
+	}
       bool pass = false;
       for (const char *const *w = attr_passthrough; *w; w++)
 	if (strcmp (*w, name) == 0)
 	  pass = true;
+      /* constructor/destructor (task #26, TK 2026-12-05): called when it
+	 suits TzD -- after the runtime's static set-up (libd_rt.c sets up
+	 before .init_array; libc2d does it from .preinit_array, ahead of
+	 the host C library's .init_array), and at exit() while the runtime
+	 is still whole.  The function must be void (void): the start-up
+	 calls it with no arguments (apply_attr_decl).  */
+      if (strcmp (name, "constructor") == 0
+	  || strcmp (name, "destructor") == 0)
+	pass = true;
       if (pass)
 	{
 	  tree args = NULL_TREE;
@@ -548,6 +590,7 @@ check_attr_mode_used (void)
 	      a.may_alias ? "may_alias"
 	      : a.transparent ? "transparent_union"
 	      : a.packed ? "packed" : "aligned");
+  drop_new_memory (&attr_decl_list);
   if (attr_decl_list)
     {
       error_at (attr_decl_loc, "attribute %qE does not apply here (task #26)",
@@ -567,9 +610,68 @@ apply_attr_decl (tree decl, tree list)
 {
   if (!list || decl == error_mark_node)
     return;
+  for (tree a = list; a; a = TREE_CHAIN (a))
+    if (is_attribute_p ("constructor", TREE_PURPOSE (a))
+	|| is_attribute_p ("destructor", TREE_PURPOSE (a)))
+      {
+	tree ft = TREE_TYPE (decl);
+	if (TREE_CODE (decl) != FUNCTION_DECL
+	    || !VOID_TYPE_P (TREE_TYPE (ft))
+	    || !prototype_p (ft)
+	    || TYPE_ARG_TYPES (ft) != void_list_node)
+	  {
+	    error_at (DECL_SOURCE_LOCATION (decl),
+		      "attribute %qE applies only to a function of type "
+		      "void (void) (task #26)", TREE_PURPOSE (a));
+	    return;
+	  }
+      }
   decl_attributes (&decl, list, 0);
-  /* An alias is emitted by rest_of_decl_compilation (as in C).  */
-  if (TREE_CODE (decl) == FUNCTION_DECL
+  /* A weak object defined here (a weak definition, or musl's weak_alias
+     of a static default) may be replaced at link time by a strong
+     definition of another size in another unit, but this unit's
+     pointers to it take this definition's size: a smaller default makes
+     every access past it trap, a larger one lets accesses run past the
+     object that the link really chose.  Not allowed in user mode; the
+     default goes, the strong definition is referenced (task #83).  */
+  if (VAR_P (decl) && DECL_WEAK (decl) && !flag_tzd_kernel
+      && (lookup_attribute ("alias", DECL_ATTRIBUTES (decl))
+	  || !DECL_EXTERNAL (decl)))
+    error_at (DECL_SOURCE_LOCATION (decl),
+	      "weak object %qD defined here: the link may choose another "
+	      "definition of another size, so its bounds are not known "
+	      "here", decl);
+  /* An alias of a function is one more name of that function: a list
+     may name the function by it (musl's weak_alias(__stpcpy, stpcpy);
+     task #120).  The names of a function are fixed when its body starts:
+     an alias that a list of this unit names comes before the function,
+     or the function is given the name there.  */
+  if (TREE_CODE (decl) == FUNCTION_DECL && !flag_tzd_kernel)
+    if (tree al = lookup_attribute ("alias", DECL_ATTRIBUTES (decl)))
+      {
+	tree arg = TREE_VALUE (al) ? TREE_VALUE (TREE_VALUE (al)) : NULL_TREE;
+	const char *an = IDENTIFIER_POINTER (DECL_NAME (decl));
+	if (arg && TREE_CODE (arg) == STRING_CST
+	    && !tzd_name_in_list_p (tzd_fn_tags (TREE_STRING_POINTER (arg)),
+				    an))
+	  {
+	    const char *target = TREE_STRING_POINTER (arg);
+	    tree td = tzd_lookup (get_identifier (target));
+	    if (td && TREE_CODE (td) == FUNCTION_DECL && DECL_INITIAL (td)
+		&& tzd_name_listed_p (an))
+	      error_at (DECL_SOURCE_LOCATION (decl),
+			"%qs is in a %<writer=%> or %<onetime=%> list and is "
+			"an alias of function %qs, which is already defined: "
+			"write %<// @tzd group=%s%> before that function",
+			an, target, an);
+	    else
+	      tzd_fn_tag_add (target, an, DECL_SOURCE_LOCATION (decl));
+	  }
+      }
+  /* An alias is emitted by rest_of_decl_compilation (as in C), for a
+     variable as for a function (musl's weak_alias of lock pointers; an
+     extern variable alias was left an undefined reference, task #83).  */
+  if ((TREE_CODE (decl) == FUNCTION_DECL || VAR_P (decl))
       && (lookup_attribute ("alias", DECL_ATTRIBUTES (decl))
 	  || lookup_attribute ("weakref", DECL_ATTRIBUTES (decl))))
     rest_of_decl_compilation (decl, 1, 0);
@@ -603,6 +705,9 @@ static GTY(()) tree tzd_sh_load_typed_decl;
    (section tzd_shtyped, task #70).  */
 static GTY(()) vec<tree, va_gc> *shtyped_list;
 static GTY(()) tree tzd_sh_store_decl;
+static GTY(()) tree tzd_sh_load_atomic_decl;   /* task #83 */
+static GTY(()) tree tzd_sh_xchg_decl;
+static GTY(()) tree tzd_sh_cas_decl;
 static GTY(()) tree tzd_sh_copy_decl;
 static GTY(()) tree tzd_sh_wipe_decl;
 static GTY(()) tree tzd_sh_wipe_data_decl;
@@ -771,6 +876,13 @@ fn_abi_mismatch_p (tree a, tree b)
   for (; pa && pb; pa = TREE_CHAIN (pa), pb = TREE_CHAIN (pb))
     if (TZD_MPTR_P (TREE_VALUE (pa)) != TZD_MPTR_P (TREE_VALUE (pb)))
       return true;
+  /* Different parameter counts: a managed pointer parameter past the end
+     of the shorter list would be called with whatever the registers hold
+     (a forged {addr, base, size}), e.g. void(*)(void) made
+     void(*)(int, void *).  Seen in OpenSSL's ssl3_callback_ctrl.  */
+  for (tree rest = pa ? pa : pb; rest; rest = TREE_CHAIN (rest))
+    if (TZD_MPTR_P (TREE_VALUE (rest)))
+      return true;
   return false;
 }
 
@@ -838,6 +950,31 @@ struct ex {
      record and pointee type, for a store into a `#pragma tzd fnptr_holds`
      member (task #70).  */
   tree fdata, fdtype;
+  /* An integer made from one pointer inside this expression (a cast and
+     then +, -, &, |, ^ with plain integers): the bounds of that pointer
+     (base, size).  A cast of the integer back to a pointer in the same
+     expression gives a pointer with those bounds -- aligning a pointer
+     or setting and clearing tag bits in its low bits, written through
+     intptr_t.  It does not follow the integer into a variable.  Only
+     under `#pragma tzd pointer_via_integer` (tzd-lex.h).  */
+  tree ib, is;
+  /* A member with a declared reach (`// @tzd member=`,
+     `// @tzd reach=`): its address has SUBSIZE bytes from the member's
+     start.  RPB/RPS: the bounds its struct was reached with, which that
+     extent is checked against when the address is formed (NULL: the
+     struct is a declared object or a narrowed member, in bounds by its
+     type).  RALLOC: the limit is `alloc` -- the extent runs to the end
+     of RPB/RPS (an array declared smaller than it is allocated), and
+     SUBSIZE is what is left of the struct, used when RPB is NULL.  */
+  bool reach, ralloc;
+  tree rpb, rps;
+  /* With REACH: the annotation's "LIMIT;GROUP:WRITERS".  */
+  const char *rspec;
+  /* Task #116: this member lvalue keeps its parent's bounds by a
+     built-in rule (its name, the struct, the member); reported when its
+     address is formed (TZD_NOTE_IMPLICIT).  */
+  const char *imp;
+  tree imp_st, imp_id;
 };
 
 /* Inside sizeof / typeof / __alignof__ / _Generic's controlling
@@ -882,6 +1019,8 @@ mk_parts (tree type, tree a, tree b, tree s)
   e.ps = fold_convert (size_type_node, s);
   return e;
 }
+
+static void note_implicit_bounds (const char *, tree, tree, location_t);
 
 static bool
 null_const_p (const ex &e)
@@ -944,6 +1083,18 @@ init_shadow_decls (void)
 					 size_type_node, NULL_TREE));
   tzd_sh_store_decl = libd_decl ("tzd_sh_store",
 			       build_function_type_list (void_type_node,
+							 ptr_type_node, vr,
+							 NULL_TREE));
+  /* Atomic builtins on pointer slots (task #83): not pure, not merged.  */
+  tzd_sh_load_atomic_decl = libd_decl ("tzd_sh_load_atomic",
+				       build_function_type_list
+					 (vr, const_ptr_type_node, NULL_TREE));
+  tzd_sh_xchg_decl = libd_decl ("tzd_sh_xchg",
+				build_function_type_list (vr, ptr_type_node, vr,
+							  NULL_TREE));
+  tzd_sh_cas_decl = libd_decl ("tzd_sh_cas",
+			       build_function_type_list (integer_type_node,
+							 ptr_type_node,
 							 ptr_type_node, vr,
 							 NULL_TREE));
   tzd_sh_wipe_decl = libd_decl ("tzd_sh_wipe",
@@ -1298,16 +1449,77 @@ type_name_str (tree t)
   return n && TREE_CODE (n) == IDENTIFIER_NODE ? IDENTIFIER_POINTER (n) : NULL;
 }
 
-/* Is L a union member named by `#pragma tzd lazy_pointer` (task #70)?
-   Both the type as written (a typedef) and its main variant (the tag)
-   are tried.  */
+/* `// @tzd member=ROOT.F1.F2 ...` (task #116): a path from ROOT (a type
+   name, or "FUNCTION:VARIABLE") through members of unnamed types.  Called
+   when TYPE, which ROOT names, is complete: the last member of each such
+   path gets the annotation, as if it were written right before it.  */
+static void
+apply_reach_paths (const char *root, tree type, location_t loc)
+{
+  const char *ty, *fl, *spec;
+  for (int i = 0; tzd_member_reach_entry (i, &ty, &fl, &spec); i++)
+    {
+      if (strcmp (ty, root) != 0
+	  || (!strchr (fl, '.') && !strchr (root, ':')))
+	continue;
+      tree t = type, f = NULL_TREE;
+      const char *q = fl;
+      for (;;)
+	{
+	  size_t k = strcspn (q, ".");
+	  if (f)
+	    {
+	      /* The member before this one is the way in: its type has no
+		 name of its own (a named type is annotated by its name).  */
+	      t = TREE_TYPE (f);
+	      if (!RECORD_OR_UNION_TYPE_P (t) || type_name_str (t))
+		{
+		  error_at (loc, "%<@tzd member=%s.%s%>: %qE is not of an "
+			    "unnamed struct or union type; name the type of "
+			    "the member itself", ty, fl, DECL_NAME (f));
+		  f = NULL_TREE;
+		  break;
+		}
+	    }
+	  tree g = TYPE_FIELDS (t);
+	  for (; g; g = DECL_CHAIN (g))
+	    if (TREE_CODE (g) == FIELD_DECL && DECL_NAME (g)
+		&& strlen (IDENTIFIER_POINTER (DECL_NAME (g))) == k
+		&& memcmp (IDENTIFIER_POINTER (DECL_NAME (g)), q, k) == 0)
+	      break;
+	  if (!g)
+	    {
+	      error_at (loc, "%<@tzd member=%s.%s%>: no member %<%.*s%> on "
+			"the way", ty, fl, (int) k, q);
+	      f = NULL_TREE;
+	      break;
+	    }
+	  f = g;
+	  if (!q[k])
+	    break;
+	  q += k + 1;
+	}
+      if (f && !lookup_attribute ("tzd reach", DECL_ATTRIBUTES (f)))
+	DECL_ATTRIBUTES (f)
+	  = tree_cons (get_identifier ("tzd reach"),
+		       build_string (strlen (spec) + 1, spec),
+		       DECL_ATTRIBUTES (f));
+    }
+}
+
+/* Is L a union or structure member named by `#pragma tzd lazy_pointer`
+   (task #70: a union member read before it is known to be the live one;
+   task #83: a structure member saved and restored before the program
+   first set it, zlib's z_stream_s.next_in)?  Both the type as written (a
+   typedef) and its main variant (the tag) are tried.  */
 static bool
 lazy_slot_p (tree l)
 {
   if (TREE_CODE (l) != COMPONENT_REF)
     return false;
   tree u = TREE_TYPE (TREE_OPERAND (l, 0)), f = TREE_OPERAND (l, 1);
-  if (TREE_CODE (u) != UNION_TYPE || !DECL_NAME (f))
+  if ((TREE_CODE (u) != UNION_TYPE && TREE_CODE (u) != RECORD_TYPE)
+      || !DECL_NAME (f))
     return false;
   const char *fn = IDENTIFIER_POINTER (DECL_NAME (f));
   const char *n1 = type_name_str (u), *n2 = type_name_str (TYPE_MAIN_VARIANT (u));
@@ -1991,6 +2203,50 @@ fam_array_type_p (tree t)
 	      && tree_int_cst_sgn (TYPE_MAX_VALUE (dom)) <= 0));
 }
 
+static const char *member_reach_spec (tree, tree);
+static bool member_reach_writer_p (const char *);
+static tree who_addr (void);
+static tree name_id (const char *);
+static const char *reach_spec_group (const char *);
+static bool cur_fn_reach_writer_p (void);
+
+/* Is a member's reach kept at run time (libc2d reach.c, kc2d in the
+   kernel: every pointer has the member's own bounds, and an access past
+   them is let through for the holders of its group only; task #119,
+   #143)?  -ftzd-mpx (its bounds failure is a CPU fault) gives the
+   address the wider bounds at compile time, in the writers.  */
+static bool
+reach_at_run_time_p (void)
+{
+  return !flag_tzd_mpx;
+}
+
+static tree build_check (tree, tree, tree, tree, location_t);
+
+/* F, the last member of struct ST, is a trailing array that reaches the
+   end of the enclosing allocation.  data[] and [0] say so in the
+   declaration.  [1] does not (it is also a plain one-element array): in
+   user mode it does only when its declared reach is `alloc`
+   (`// @tzd member=ST.F ... reach=alloc`, task #116).  */
+static bool
+tail_array_member_p (tree st, tree f)
+{
+  tree ft = TREE_TYPE (f);
+  if (TREE_CODE (st) != RECORD_TYPE || !last_field_p (f)
+      || !fam_array_type_p (ft))
+    return false;
+  if (flag_tzd_kernel || !TYPE_SIZE_UNIT (ft)
+      || integer_zerop (TYPE_SIZE_UNIT (ft)))
+    return true;
+  /* With the reach kept at run time the array is a one-element array in
+     every pointer; its reach is in the ledger (reach_bounds).  */
+  if (reach_at_run_time_p ())
+    return false;
+  const char *spec = member_reach_spec (st, f);
+  return (spec && strncmp (spec, "alloc;", 6) == 0
+	  && member_reach_writer_p (spec));
+}
+
 /* Struct TYPE ends in a flexible array, directly or through its last
    member.  */
 static bool
@@ -2015,7 +2271,7 @@ ends_in_fam_p (tree type)
       last = f;
   if (!last)
     return false;
-  return fam_array_type_p (TREE_TYPE (last))
+  return tail_array_member_p (type, last)
 	 || ends_in_fam_p (TREE_TYPE (last));
 }
 
@@ -2047,6 +2303,158 @@ fam_container_bounds (tree t, tree *base, tree *size)
   return true;
 }
 
+static GTY(()) tree reach_back_decl;
+static GTY(()) tree reach_back_type;
+static GTY(()) tree reach_open_decl;
+/* A call of tzd_reach_back for the pointer at A with the bounds
+   [B, B+S) in the function being compiled: an { address, base, size }
+   record (reach_back_type), evaluated once.  The address comes back
+   through the call too: what follows the pointers of a group through
+   the program (tzd-pass.cc, the flow record) sees one value, the
+   pointer after the cast.  */
+static tree
+reach_back_call (tree a, tree b, tree s, location_t loc)
+{
+  if (!reach_back_decl)
+    {
+      tree r = make_node (RECORD_TYPE);
+      tree fa = build_decl (BUILTINS_LOCATION, FIELD_DECL,
+			    get_identifier ("a"), ptr_type_node);
+      tree f0 = build_decl (BUILTINS_LOCATION, FIELD_DECL,
+			    get_identifier ("b"), ptr_type_node);
+      tree f1 = build_decl (BUILTINS_LOCATION, FIELD_DECL,
+			    get_identifier ("s"), size_type_node);
+      DECL_CONTEXT (fa) = r;
+      DECL_CONTEXT (f0) = r;
+      DECL_CONTEXT (f1) = r;
+      DECL_CHAIN (fa) = f0;
+      DECL_CHAIN (f0) = f1;
+      TYPE_FIELDS (r) = fa;
+      layout_type (r);
+      reach_back_type = r;
+      reach_back_decl
+	= libd_decl ("tzd_reach_back",
+		     build_function_type_list (r, const_ptr_type_node,
+					       const_ptr_type_node,
+					       size_type_node,
+					       const_ptr_type_node,
+					       NULL_TREE));
+    }
+  tree call
+    = build_call_expr_loc (loc, reach_back_decl, 4,
+			   fold_convert (const_ptr_type_node, a),
+			   fold_convert (const_ptr_type_node, b),
+			   fold_convert (size_type_node, s), who_addr ());
+  return save_expr (call);
+}
+
+/* The address ADDR of a member with a declared reach E: check the
+   extent against the bounds the struct was reached with and give its
+   size in *SIZE.  For `alloc` the extent is what those bounds leave
+   after ADDR (nothing when ADDR is outside them).  Returns ADDR, with
+   the check in front.  */
+static tree
+reach_bounds (const ex &e, tree addr, tree *size, tree own, location_t loc)
+{
+  addr = save_expr (addr);
+  *size = e.subsize;
+  /* Every such address is a place where the source reaches past a
+     member and TzD lets it through by annotation (TK 2026-12-07): say
+     so, so the places can be listed and the source fixed one day.  */
+  if (!unevaluated)
+    {
+      tree mn = (TREE_CODE (e.t) == COMPONENT_REF
+		 ? DECL_NAME (TREE_OPERAND (e.t, 1)) : NULL_TREE);
+      const char *how = (e.ralloc ? "to the end of its allocation"
+			 : "a fixed extent in its struct");
+      /* Shown under -w as well (a note): the build must not hide that it
+	 goes through on a compromise.  */
+      if (inhibit_warnings)
+	inform (loc, "tzd: compromise: the address of member %qE reaches "
+		"past the member by annotation (%s)", mn, how);
+      else
+	warning_at (loc, 0, "tzd: compromise: the address of member %qE "
+		    "reaches past the member by annotation (%s)", mn, how);
+    }
+  bool at_run = (reach_at_run_time_p () && e.rspec && own && !unevaluated
+		 && current_function_decl && !static_init_depth);
+  tree rpb = e.rpb, rps = e.rps;
+  if (rpb && e.ralloc && at_run)
+    {
+      /* `alloc` in a struct that was itself reached through a member
+	 with an open reach (restore (&elt->sv.v), then sv->tail): the
+	 allocation is the one that member's address was formed in; this
+	 writer gets its bounds from the ledger.  */
+      tree bs = reach_back_call (rpb, rpb, rps, loc);
+      tree f0 = DECL_CHAIN (TYPE_FIELDS (reach_back_type));
+      rpb = build3 (COMPONENT_REF, ptr_type_node, bs, f0, NULL_TREE);
+      rps = build3 (COMPONENT_REF, size_type_node, bs, DECL_CHAIN (f0),
+		    NULL_TREE);
+    }
+  if (rpb)
+    {
+      if (e.ralloc)
+	{
+	  tree a = fold_convert (sizetype, addr);
+	  tree lo = fold_convert (sizetype, rpb);
+	  tree hi = size_binop (PLUS_EXPR, lo,
+				fold_convert (sizetype, rps));
+	  tree in = fold_build2 (TRUTH_AND_EXPR, boolean_type_node,
+				 fold_build2 (GE_EXPR, boolean_type_node,
+					      a, lo),
+				 fold_build2 (LE_EXPR, boolean_type_node,
+					      a, hi));
+	  *size = save_expr (fold_build3 (COND_EXPR, sizetype, in,
+					  size_binop (MINUS_EXPR, hi, a),
+					  size_zero_node));
+	}
+      else
+	{
+	  tree chk = build_check (addr, rpb, rps, e.subsize, loc);
+	  if (chk)
+	    addr = save_expr (build2 (COMPOUND_EXPR, TREE_TYPE (addr), chk,
+				      addr));
+	}
+    }
+  if (at_run)
+    {
+      /* The pointer has the member's own bounds.  The ledger takes the
+	 reach: an access past the member is let through at run time for
+	 the writers of the group, whoever holds the pointer then
+	 (tzd_reach_open, tzd_bounds_fail).  */
+      if (!reach_open_decl)
+	reach_open_decl
+	  = libd_decl ("tzd_reach_open",
+		       build_function_type_list (void_type_node,
+						 const_ptr_type_node,
+						 size_type_node,
+						 size_type_node,
+						 const_ptr_type_node,
+						 size_type_node,
+						 const_ptr_type_node,
+						 const_ptr_type_node,
+						 NULL_TREE));
+      tree call
+	= build_call_expr_loc (loc, reach_open_decl, 7,
+			       fold_convert (const_ptr_type_node, addr),
+			       fold_convert (size_type_node, own),
+			       fold_convert (size_type_node, *size),
+			       /* The bounds the struct was reached with: an
+				  explicit cast in a writer gets them back
+				  (reach_back).  */
+			       rpb ? fold_convert (const_ptr_type_node, rpb)
+				   : null_pointer_node,
+			       rpb ? fold_convert (size_type_node, rps)
+				   : size_zero_node,
+			       name_id (reach_spec_group (e.rspec)),
+			       who_addr ());
+      addr = save_expr (build2 (COMPOUND_EXPR, TREE_TYPE (addr), call,
+				addr));
+      *size = own;
+    }
+  return addr;
+}
+
 static ex
 decay (ex e, location_t loc)
 {
@@ -2055,12 +2463,23 @@ decay (ex e, location_t loc)
     t = stabilize_reference (t);
   tree atype = TREE_TYPE (t);
   tree elt = TREE_TYPE (atype);
+  if (e.imp && !e.nullbase)
+    note_implicit_bounds (e.imp, e.imp_st, e.imp_id, loc);
   if (e.nullbase)
     /* ((T *)0)->a decays (the kernel's container_of type check
        ((T *)0)->name[0] in typeof): an address with no allocation behind
        it; any access through it traps.  */
     return mk_parts (tzd_mptr_type (elt), array_first_addr (t, loc),
 		     null_pointer_node, size_zero_node);
+  if (e.reach)
+    {
+      /* An array member with a declared reach: that extent from its
+	 first element.  */
+      tree size;
+      tree addr = reach_bounds (e, array_first_addr (t, loc), &size,
+				 TYPE_SIZE_UNIT (atype), loc);
+      return mk_parts (tzd_mptr_type (elt), addr, addr, size);
+    }
   if (e.tail)
     {
       /* Flexible-array idiom: up to the end of the enclosing allocation.  */
@@ -2298,6 +2717,15 @@ rvalue (ex e, location_t loc)
     }
   if (e.t && e.lv && TZD_MSLOT_P (TREE_TYPE (e.t)))
     /* Managed pointer stored in memory: 8 bytes plus its shadow entry.  */
+    return mk (slot_load (e.t, mrec (e.type), loc), e.type);
+  if (e.t && !e.lv && TZD_MSLOT_P (TREE_TYPE (e.t))
+      && handled_component_p (e.t))
+    /* A pointer member of a struct rvalue (f ().ptr, libcrux's
+       as_ref (ct).ptr): the struct is a temporary in memory (the
+       callee's return slot, whose shadow entries it wrote), so the
+       member is a slot like any other -- its 8 bytes alone are not a
+       value record (task #83).  A temporary made without entries makes
+       the load trap.  */
     return mk (slot_load (e.t, mrec (e.type), loc), e.type);
   if (e.t && raw_data_ptr_p (e.type))
     {
@@ -2947,6 +3375,44 @@ handout_arg (ex a, tree raw, location_t loc)
   return mk (fold_convert (raw, r), raw);
 }
 
+/* The failure of a bounds check of N bytes at A against [B, B + S).  With
+   the reach kept at run time it goes to tzd_bounds_fail, which returns
+   when the access is inside a member's open reach and this function
+   holds its group (its record: who_addr).  Otherwise the trap.  */
+static GTY(()) tree bounds_fail_decl;
+static tree
+bounds_fail_call (location_t loc, tree a, tree b, tree s, tree n)
+{
+  /* Kernel mode: every unit sees the lists of every group (the header
+     given with -include), so a function that no group with a reach names
+     never holds one: the trap, as before (kc2d's tzd_trap_bounds says
+     whose member the object is).  */
+  if (!reach_at_run_time_p () || !current_function_decl
+      || (flag_tzd_kernel && !cur_fn_reach_writer_p ()))
+    return trap_bounds_call (loc, "out-of-bounds pointer access", a, b, s, n);
+  if (!bounds_fail_decl)
+    bounds_fail_decl
+      = libd_decl ("tzd_bounds_fail",
+		   build_function_type_list (void_type_node,
+					     const_ptr_type_node,
+					     const_ptr_type_node,
+					     const_ptr_type_node,
+					     size_type_node, size_type_node,
+					     const_ptr_type_node, NULL_TREE));
+  expanded_location xl = expand_location (loc);
+  char *msg = xasprintf ("%s:%d: tzd: out-of-bounds pointer access\n",
+			 xl.file ? xl.file : "?", xl.line);
+  tree m = build_string_literal (strlen (msg) + 1, msg);
+  free (msg);
+  tree fn = who_addr ();
+  return build_call_expr_loc (loc, bounds_fail_decl, 6, m,
+			      fold_convert (const_ptr_type_node, a),
+			      fold_convert (const_ptr_type_node, b),
+			      fold_convert (size_type_node, s),
+			      fold_convert (size_type_node, n),
+			      fold_convert (const_ptr_type_node, fn));
+}
+
 static tree
 build_check (tree a, tree b, tree s, tree n, location_t loc)
 {
@@ -3033,8 +3499,7 @@ build_check (tree a, tree b, tree s, tree n, location_t loc)
     }
   tree trap = build3 (COND_EXPR, void_type_node, isnull,
 		      trap_bounds_call (loc, "null pointer access", a, b, s, n),
-		      trap_bounds_call (loc, "out-of-bounds pointer access",
-					a, b, s, n));
+		      bounds_fail_call (loc, a, b, s, n));
   tree chk = build3 (COND_EXPR, void_type_node, badc, trap,
 		     build_empty_stmt (loc));
   if (dead)
@@ -3135,7 +3600,7 @@ deref (ex p, location_t loc, tree field = NULL_TREE,
   if (view)
     chk = NULL_TREE;
   else
-  if (field && last_field_p (field) && fam_array_type_p (TREE_TYPE (field)))
+  if (field && tail_array_member_p (DECL_CONTEXT (field), field))
     /* p->arr for a trailing flexible array: its address (it decays, no
        read), bounded by *p's own bounds, so an element read still checks
        against them (container_of(NULL, struct tnode, rcu)->kv at the end
@@ -3316,6 +3781,8 @@ address_of (ex e, location_t loc)
       return mk_parts (ptype, addr, addr, size_zero_node);
     }
   mark_addressable (e.t);
+  if (e.imp)
+    note_implicit_bounds (e.imp, e.imp_st, e.imp_id, loc);
   e.t = drop_base_check (e.t);
   tree addr = build_fold_addr_expr_with_type_loc (loc, e.t,
 						  build_pointer_type (e.type));
@@ -3323,6 +3790,12 @@ address_of (ex e, location_t loc)
     {
       /* &s.f / &p->f: bounds of the member only, so writes through it
 	 cannot reach neighbouring members (task #21).  */
+      if (e.reach)
+	{
+	  tree size;
+	  addr = reach_bounds (e, addr, &size, TYPE_SIZE_UNIT (e.type), loc);
+	  return mk_parts (ptype, addr, addr, size);
+	}
       addr = save_expr (addr);
       return mk_parts (ptype, addr, addr,
 		       e.subsize ? e.subsize : TYPE_SIZE_UNIT (e.type));
@@ -3482,6 +3955,60 @@ static tree libd_redirect (tree fndecl);
 
 /* Convert E to TYPE.  EXPLICIT_P for casts.  RAW_P when the target is a
    native pointer parameter of a GCC builtin.  */
+/* Is the function being compiled a writer of a group that some member
+   reach names?  */
+static bool
+cur_fn_reach_writer_p (void)
+{
+  static tree last_fn;
+  static bool last;
+  if (!current_function_decl)
+    return false;
+  if (last_fn == current_function_decl)
+    return last;
+  last_fn = current_function_decl;
+  last = false;
+  const char *ty, *fl, *spec;
+  for (int i = 0; tzd_member_reach_entry (i, &ty, &fl, &spec); i++)
+    if (spec && member_reach_writer_p (spec))
+      {
+	last = true;
+	break;
+      }
+  return last;
+}
+
+/* E (its parts taken) is a pointer cast explicitly to the pointer type
+   TYPE.  A member's address with a declared reach has the member's own
+   bounds at run time.  Code that goes back from it to the enclosing
+   object -- (Derived *) base, (char *) p - offsetof (...) -- writes a
+   cast to another pointer type: in a writer of the group, the cast gives
+   the bounds of the pointer the member's address was formed from
+   (tzd_reach_back; the ledger knows them).  Other functions, and other
+   pointers, keep what they have.  */
+static void
+reach_back (ex &e, tree type, location_t loc)
+{
+  if (!reach_at_run_time_p () || unevaluated || static_init_depth
+      || !e.pb || !e.ps || !cur_fn_reach_writer_p ())
+    return;
+  if (TYPE_MAIN_VARIANT (TZD_MPTR_TARGET (e.type))
+      == TYPE_MAIN_VARIANT (TZD_MPTR_TARGET (type)))
+    return;
+  if (integer_zerop (e.ps))
+    return;
+  tree at = TREE_TYPE (e.pa);
+  tree call = reach_back_call (e.pa, e.pb, e.ps, loc);
+  tree fa = TYPE_FIELDS (reach_back_type);
+  tree f0 = DECL_CHAIN (fa);
+  e.pa = fold_convert_loc (loc, at,
+			   build3 (COMPONENT_REF, ptr_type_node, call, fa,
+				   NULL_TREE));
+  e.pb = build3 (COMPONENT_REF, ptr_type_node, call, f0, NULL_TREE);
+  e.ps = build3 (COMPONENT_REF, size_type_node, call, DECL_CHAIN (f0),
+		 NULL_TREE);
+}
+
 static ex
 convert_to (ex e, tree type, location_t loc, bool explicit_p)
 {
@@ -3507,6 +4034,8 @@ convert_to (ex e, tree type, location_t loc, bool explicit_p)
 	  if (!explicit_p)
 	    pointer_mismatch (type, e.type, loc);
 	  parts (e);
+	  if (explicit_p)
+	    reach_back (e, type, loc);
 	  return mk_parts (type, e.pa, e.pb, e.ps);
 	}
       if (null_const_p (e))
@@ -3578,6 +4107,12 @@ convert_to (ex e, tree type, location_t loc, bool explicit_p)
 	     pointer cast to a type that passes an integer there (bash's
 	     INVALID_SIGNAL_HANDLER, a function cast to a signal handler)
 	     gets the integer as a pointer that reaches no bytes.  */
+	  /* The integer was made from one pointer in this expression
+	     (ex::ib): the pointer made from it has that pointer's bounds.
+	     An access is checked against them as before the round trip.  */
+	  if (explicit_p && e.ib && !flag_tzd_kernel)
+	    return mk_parts (type, fold_convert (mp_native (type), e.t),
+			     e.ib, e.is);
 	  if (!flag_tzd_kernel && !unevaluated
 	      && !(current_function_decl
 		   && DECL_ARTIFICIAL (current_function_decl)
@@ -3588,8 +4123,22 @@ convert_to (ex e, tree type, location_t loc, bool explicit_p)
 	    {
 	      tree c = e.t;
 	      STRIP_NOPS (c);
+	      /* A constant in the first page is a sentinel too, like the
+		 all-ones one: `#define local_tz ((timezone_t) 1)` (gnulib),
+		 SQLite's (sqlite3_mutex *) 8, OpenSSL's and httpd's marker
+		 values.  No object can be at such an address (the page at 0
+		 is never mapped), so it is a value to compare, not an
+		 address: it reaches no bytes and any access traps.  A
+		 constant beyond the first page, or any computed integer,
+		 stays an error.  */
 	      if (!VOID_TYPE_P (TZD_MPTR_TARGET (type))
-		  && !(TREE_CODE (c) == INTEGER_CST && integer_all_onesp (c)))
+		  /* `#pragma tzd integer_in_pointer`: the unit says its
+		     explicit casts carry integers (tzd-lex.h).  */
+		  && !(explicit_p && tzd_pragma_integer_in_pointer)
+		  && !(TREE_CODE (c) == INTEGER_CST
+		       && (integer_all_onesp (c)
+			   || (tree_fits_uhwi_p (c)
+			       && tree_to_uhwi (c) < 4096))))
 		{
 		  error_at (loc, "an integer converted to %qT is a real "
 			    "address; only kernel mode (%<-ftzd-kernel%>) "
@@ -3667,12 +4216,30 @@ convert_to (ex e, tree type, location_t loc, bool explicit_p)
 	    }
 	  if (!explicit_p)
 	    warning_at (loc, 0, "making integer from pointer without a cast");
-	  return mk (fold_convert (type, e.pa), type);
+	  ex r = mk (fold_convert (type, e.pa), type);
+	  if (explicit_p && tzd_pragma_pointer_via_integer
+	      && !flag_tzd_kernel && !unevaluated
+	      && !static_init_depth
+	      && TYPE_PRECISION (type) == POINTER_SIZE)
+	    {
+	      r.ib = save_expr (e.pb);
+	      r.is = save_expr (e.ps);
+	    }
+	  return r;
 	}
       if (fnptr_p (e.type))
 	return mk (fold_convert (type, e.t), type);
       if (arith_p (e.type))
-	return mk (convert (type, e.t), type);
+	{
+	  ex r = mk (convert (type, e.t), type);
+	  if (e.ib && INTEGRAL_TYPE_P (e.type)
+	      && TYPE_PRECISION (type) == POINTER_SIZE)
+	    {
+	      r.ib = e.ib;
+	      r.is = e.is;
+	    }
+	  return r;
+	}
       error_at (loc, "incompatible type for conversion to integer");
       return err ();
     }
@@ -4108,6 +4675,17 @@ binop (const char *op, ex a, ex b, location_t loc)
   bool ice = a.ice && b.ice;
   ex r = binop_1 (op, a, b, loc);
   r.ice = ice && !bad (r);
+  /* An integer made from one pointer stays "of that pointer" through
+     arithmetic with plain integers (ex::ib).  Two such operands (a
+     difference of addresses) give a plain integer.  */
+  if (!bad (r) && r.t && INTEGRAL_TYPE_P (r.type)
+      && TYPE_PRECISION (r.type) == POINTER_SIZE && !op[1]
+      && strchr ("+-&|^", op[0]) && (!a.ib != !b.ib)
+      && !(op[0] == '-' && b.ib))
+    {
+      r.ib = a.ib ? a.ib : b.ib;
+      r.is = a.ib ? a.is : b.is;
+    }
   return r;
 }
 
@@ -4324,15 +4902,337 @@ struct fn_ctx {
      are not checked against write groups; its callers' pointer arguments
      are (task #79).  */
   bool delegate;
+  /* The function is named by a group (its own name is in a writer= or
+     onetime= list seen so far, a group name was given to it, or the
+     unit exports its names): it has a record of its own (WHO_VAR, in
+     its frame), takes who called it and says whom it calls (task #120,
+     #121).  */
+  bool aware;
+  tree who_var;
+  /* A function no group names: one constant record, for messages.  */
+  tree who_static;
 };
 
 static fn_ctx *cur_fn;
+
 static tree *cur_stmts;
+
+/* ------------------------------------------------------------------ */
+/* Names and holders (task #120, #121; libc2d names.c).
+
+   A writer= or onetime= list holds names.  A name is a group name, not
+   a function: a function has its own function name and the group names
+   given to it (`// @tzd group=N` on the function, `// @tzd function=F
+   group=N` elsewhere).  In the program a name is the address of the one
+   copy of its text (name_id) and a function is its address; the run
+   time compares those, never the text.
+
+   Section tzd_nm lists { name, function, how, where } for the functions
+   defined in the unit, section tzd_gl { group, name, kind } for the
+   lists of its groups; the runtime joins them.
+
+   A function that a group names keeps a record { function, name, by }
+   in its frame.  BY is the record of the function that called it, taken
+   at its start when the caller said the call was to this function
+   (tzd_grant_take; the caller: tzd_grant_set right before the call,
+   after the arguments).  A onetime function holds the group only for a
+   call by a holder: the run time follows BY.  */
+
+#define TZD_K_WRITER 1
+#define TZD_K_ONETIME 2
+
+static GTY(()) tree who_type;
+static GTY(()) tree grant_set_decl;
+static GTY(()) tree grant_take_decl;
+static GTY(()) tree reach_on_decl;
+static GTY(()) vec<tree, va_gc> *name_syms;
+static GTY(()) vec<tree, va_gc> *nm_fns;	/* aware, defined here */
+
+/* struct tzd_who { const void *fn; const char *name;
+		    const struct tzd_who *by; }.  */
+static tree
+get_who_type (void)
+{
+  if (who_type)
+    return who_type;
+  tree r = make_node (RECORD_TYPE);
+  tree f0 = build_decl (BUILTINS_LOCATION, FIELD_DECL, get_identifier ("fn"),
+			const_ptr_type_node);
+  tree f1 = build_decl (BUILTINS_LOCATION, FIELD_DECL,
+			get_identifier ("name"), const_ptr_type_node);
+  tree f2 = build_decl (BUILTINS_LOCATION, FIELD_DECL, get_identifier ("by"),
+			const_ptr_type_node);
+  DECL_CONTEXT (f0) = DECL_CONTEXT (f1) = DECL_CONTEXT (f2) = r;
+  DECL_CHAIN (f0) = f1;
+  DECL_CHAIN (f1) = f2;
+  TYPE_FIELDS (r) = f0;
+  layout_type (r);
+  return who_type = r;
+}
+
+/* The run time's tzd_reach_on: not zero once the program may have a
+   group at work.  */
+static tree
+reach_on_ref (void)
+{
+  if (!reach_on_decl)
+    {
+      reach_on_decl = build_decl (BUILTINS_LOCATION, VAR_DECL,
+				  get_identifier ("tzd_reach_on"),
+				  long_unsigned_type_node);
+      TREE_PUBLIC (reach_on_decl) = 1;
+      DECL_EXTERNAL (reach_on_decl) = 1;
+      DECL_ARTIFICIAL (reach_on_decl) = 1;
+      TREE_USED (reach_on_decl) = 1;
+    }
+  return reach_on_decl;
+}
+
+/* One constant string in the program per TEXT, under a symbol made of
+   PREFIX and KEY: its address (a const void *).  */
+static tree
+one_copy_string (const char *prefix, const char *key, const char *text)
+{
+  char *sym = concat (prefix, key, NULL);
+  tree id = get_identifier (sym);
+  free (sym);
+  for (unsigned i = 0; i < vec_safe_length (name_syms); i++)
+    if (DECL_NAME ((*name_syms)[i]) == id)
+      return fold_convert (const_ptr_type_node,
+			   build_fold_addr_expr ((*name_syms)[i]));
+  size_t len = strlen (text);
+  tree str = build_string (len + 1, text);
+  tree at = build_array_type (char_type_node,
+			      build_index_type (size_int (len)));
+  TREE_TYPE (str) = at;
+  tree d = build_decl (BUILTINS_LOCATION, VAR_DECL, id, at);
+  TREE_STATIC (d) = 1;
+  TREE_PUBLIC (d) = 1;
+  TREE_READONLY (d) = 1;
+  DECL_ARTIFICIAL (d) = 1;
+  TREE_USED (d) = 1;
+  TREE_ADDRESSABLE (d) = 1;
+  DECL_INITIAL (d) = str;
+  SET_DECL_ALIGN (d, BITS_PER_UNIT);
+  DECL_USER_ALIGN (d) = 1;
+  make_decl_one_only (d, DECL_ASSEMBLER_NAME (d));
+  DECL_VISIBILITY (d) = VISIBILITY_HIDDEN;
+  DECL_VISIBILITY_SPECIFIED (d) = 1;
+  rest_of_decl_compilation (d, 1, 0);
+  vec_safe_push (name_syms, d);
+  return fold_convert (const_ptr_type_node, build_fold_addr_expr (d));
+}
+
+/* The id of NAME: the address of its text, one in the program.  The
+   symbol spells the name with '_' doubled and any other character that
+   is not a letter or a digit as _XX.  */
+static tree
+name_id (const char *name)
+{
+  char *m = XNEWVEC (char, strlen (name) * 3 + 1), *q = m;
+  for (const char *c = name; *c; c++)
+    if (ISALNUM (*c))
+      *q++ = *c;
+    else if (*c == '_')
+      *q++ = '_', *q++ = '_';
+    else
+      q += sprintf (q, "_%02x", (unsigned char) *c);
+  *q = 0;
+  tree r = one_copy_string ("__tzd_nm_", m, name);
+  free (m);
+  return r;
+}
+
+/* What function FN is for group G, from the annotations seen so far:
+   TZD_K_WRITER (one of its names is in the group's writer= list, or G
+   was given to it), TZD_K_ONETIME (one is in the onetime= list).  */
+static int
+fn_group_kind (tree fn, const char *g)
+{
+  if (!fn || !DECL_NAME (fn))
+    return 0;
+  const char *name = IDENTIFIER_POINTER (DECL_NAME (fn));
+  const char *tags = tzd_fn_tags (name);
+  const char *w = NULL, *o = NULL;
+  int k = 0;
+  if (tzd_name_in_list_p (tags, g))
+    k |= TZD_K_WRITER;
+  if (!tzd_group_find (g, &w, &o))
+    return k;
+  if (tzd_name_in_list_p (w, name))
+    k |= TZD_K_WRITER;
+  if (tzd_name_in_list_p (o, name))
+    k |= TZD_K_ONETIME;
+  for (const char *t = tags; t && *t; )
+    {
+      size_t n = strcspn (t, ",");
+      char *one = xstrndup (t, n);
+      if (tzd_name_in_list_p (w, one))
+	k |= TZD_K_WRITER;
+      if (tzd_name_in_list_p (o, one))
+	k |= TZD_K_ONETIME;
+      free (one);
+      t += n;
+      if (*t == ',')
+	t++;
+    }
+  return k;
+}
+
+/* The group of the reach SPEC ("LIMIT;G").  */
+static const char *
+reach_spec_group (const char *spec)
+{
+  const char *g = strchr (spec, ';');
+  return g ? g + 1 : spec;
+}
+
+/* Is function FNDECL, whose definition starts, named by a group?  */
+static bool
+fn_aware_p (tree fndecl)
+{
+  if (!DECL_NAME (fndecl))
+    return false;
+  const char *name = IDENTIFIER_POINTER (DECL_NAME (fndecl));
+  return (tzd_fn_tags (name) != NULL || tzd_name_listed_p (name)
+	  || (flag_tzd_export_names && TREE_PUBLIC (fndecl)));
+}
+
+/* The record of the function being compiled, as a const void *: its
+   own (in its frame) when a group names it, else one constant for its
+   messages.  Null outside a function.  */
+static tree
+who_addr (void)
+{
+  if (!cur_fn || !current_function_decl || !DECL_NAME (current_function_decl))
+    return null_pointer_node;
+  if (cur_fn->who_var)
+    return fold_convert (const_ptr_type_node,
+			 build_fold_addr_expr (cur_fn->who_var));
+  if (!cur_fn->who_static)
+    {
+      static unsigned serial;
+      tree wt = get_who_type ();
+      const char *nm = IDENTIFIER_POINTER (DECL_NAME (current_function_decl));
+      char *sym = xasprintf ("__tzd_who_%u", serial++);
+      tree d = build_decl (BUILTINS_LOCATION, VAR_DECL, get_identifier (sym),
+			   wt);
+      free (sym);
+      tree f0 = TYPE_FIELDS (wt), f1 = DECL_CHAIN (f0), f2 = DECL_CHAIN (f1);
+      vec<constructor_elt, va_gc> *e = NULL;
+      CONSTRUCTOR_APPEND_ELT (e, f0, null_pointer_node);
+      CONSTRUCTOR_APPEND_ELT (e, f1,
+			      fold_convert (const_ptr_type_node,
+					    build_string_literal
+					      (strlen (nm) + 1, nm)));
+      CONSTRUCTOR_APPEND_ELT (e, f2, null_pointer_node);
+      tree c = build_constructor (wt, e);
+      TREE_CONSTANT (c) = TREE_STATIC (c) = 1;
+      TREE_STATIC (d) = 1;
+      TREE_PUBLIC (d) = 0;
+      TREE_READONLY (d) = 1;
+      DECL_ARTIFICIAL (d) = 1;
+      DECL_IGNORED_P (d) = 1;
+      TREE_USED (d) = 1;
+      TREE_ADDRESSABLE (d) = 1;
+      DECL_INITIAL (d) = c;
+      rest_of_decl_compilation (d, 1, 0);
+      cur_fn->who_static = d;
+    }
+  return fold_convert (const_ptr_type_node,
+		       build_fold_addr_expr (cur_fn->who_static));
+}
+
+/* The start of a function that a group names: its record, with who
+   called it (when the program has a group at work).  Returns the
+   statements; sets cur_fn->who_var.  */
+static tree frame_here (location_t loc);
+static tree
+who_begin (tree fndecl, location_t loc)
+{
+  tree wt = get_who_type ();
+  tree v = build_decl (loc, VAR_DECL, get_identifier ("__tzd_me"), wt);
+  DECL_CONTEXT (v) = fndecl;
+  DECL_ARTIFICIAL (v) = 1;
+  DECL_IGNORED_P (v) = 1;
+  TREE_USED (v) = 1;
+  TREE_ADDRESSABLE (v) = 1;
+  cur_fn->who_var = v;
+  if (!grant_take_decl)
+    {
+      grant_take_decl
+	= libd_decl ("tzd_grant_take",
+		     build_function_type_list (const_ptr_type_node,
+					       const_ptr_type_node,
+					       const_ptr_type_node, NULL_TREE));
+      grant_set_decl
+	= libd_decl ("tzd_grant_set",
+		     build_function_type_list (void_type_node,
+					       const_ptr_type_node,
+					       const_ptr_type_node,
+					       const_ptr_type_node, NULL_TREE));
+    }
+  const char *nm = IDENTIFIER_POINTER (DECL_NAME (fndecl));
+  tree f0 = TYPE_FIELDS (wt), f1 = DECL_CHAIN (f0), f2 = DECL_CHAIN (f1);
+  TREE_ADDRESSABLE (fndecl) = 1;
+  tree me = fold_convert (const_ptr_type_node,
+			  build_fold_addr_expr_loc (loc, fndecl));
+  tree taken = build3 (COND_EXPR, const_ptr_type_node,
+		       fold_build2 (NE_EXPR, boolean_type_node,
+				    reach_on_ref (),
+				    build_zero_cst (long_unsigned_type_node)),
+		       build_call_expr_loc (loc, grant_take_decl, 2, me,
+					    frame_here (loc)),
+		       null_pointer_node);
+  tree list = alloc_stmt_list ();
+  append_to_statement_list
+    (build2 (MODIFY_EXPR, const_ptr_type_node,
+	     build3 (COMPONENT_REF, const_ptr_type_node, v, f0, NULL_TREE),
+	     me), &list);
+  append_to_statement_list
+    (build2 (MODIFY_EXPR, const_ptr_type_node,
+	     build3 (COMPONENT_REF, const_ptr_type_node, v, f1, NULL_TREE),
+	     fold_convert (const_ptr_type_node,
+			   build_string_literal (strlen (nm) + 1, nm))),
+     &list);
+  append_to_statement_list
+    (build2 (MODIFY_EXPR, const_ptr_type_node,
+	     build3 (COMPONENT_REF, const_ptr_type_node, v, f2, NULL_TREE),
+	     taken), &list);
+  return list;
+}
+
+/* The frame of the function this code ends up in (its own, or the
+   function it is inlined into): where a call is made from, and where
+   its callee stands when it is compiled into the caller (libc2d
+   names.c).  */
+static tree
+frame_here (location_t loc)
+{
+  return fold_convert (const_ptr_type_node,
+		       build_call_expr_loc
+			 (loc, builtin_decl_explicit (BUILT_IN_DWARF_CFA), 0));
+}
+
+/* Right before a call to the function at TARGET in a function that a
+   group names (the arguments are evaluated): say so, for the callee to
+   take.  */
+static tree
+grant_set_stmt (tree target, location_t loc)
+{
+  tree set = build_call_expr_loc (loc, grant_set_decl, 3,
+				  fold_convert (const_ptr_type_node, target),
+				  who_addr (), frame_here (loc));
+  return build3 (COND_EXPR, void_type_node,
+		 fold_build2 (NE_EXPR, boolean_type_node, reach_on_ref (),
+			      build_zero_cst (long_unsigned_type_node)),
+		 fold_convert (void_type_node, set), build_empty_stmt (loc));
+}
 
 /* ------------------------------------------------------------------ */
 /* Write groups (task #79, spec 5/6; user space first).
 
-   `// @tzd group=G writer=F1,F2` on a variable with static storage puts
+   `// @tzd group=G writer=N1,N2` on a variable with static storage puts
    it in section tzd_grp and lists it in section tzd_grpd (libc2d
    group.c).  A store whose address may lie in tzd_grp -- through a
    pointer, or into an extern variable -- tests the address against the
@@ -4346,6 +5246,7 @@ static tree *cur_stmts;
 static GTY(()) tree grp_start_decl;
 static GTY(()) tree grp_stop_decl;
 static GTY(()) tree grp_store_decl;
+static GTY(()) tree grp_range_decl;
 static GTY(()) vec<tree, va_gc> *grp_vars;
 
 static void
@@ -4370,18 +5271,26 @@ init_grp_decls (void)
 							const_ptr_type_node,
 							const_ptr_type_node,
 							NULL_TREE));
+  grp_range_decl = libd_decl ("tzd_grp_store_range",
+			      build_function_type_list (void_type_node,
+							const_ptr_type_node,
+							size_type_node,
+							const_ptr_type_node,
+							NULL_TREE));
 }
 
-/* Are stores in the current function checked against write groups?  */
+/* Are stores in the current function checked against write groups?  A
+   library function is a function like any other: it writes a group's
+   memory when the group names it (task #121).  */
 static bool
 grp_active_p (void)
 {
-  return !flag_tzd_kernel && current_function_decl && cur_fn
-	 && !cur_fn->delegate && !static_init_depth && !unevaluated;
+  return current_function_decl && cur_fn
+	 && !static_init_depth && !unevaluated;
 }
 
-/* The group of variable DECL: a TREE_LIST (group name, writers) of
-   STRING_CSTs, or NULL_TREE.  */
+/* The group of variable DECL: a TREE_LIST whose purpose is the group
+   name (a STRING_CST), or NULL_TREE.  */
 static tree
 grp_of (tree decl)
 {
@@ -4391,31 +5300,24 @@ grp_of (tree decl)
   return a ? TREE_VALUE (a) : NULL_TREE;
 }
 
-/* Is function FN one of the writers of group G?  */
+/* Kernel mode: parameter I of the assembly function NAME is declared a
+   pointer to non-const, and the function only reads through it
+   (copy_page (to, from): arch/x86/lib/copy_page_64.S).  */
 static bool
-grp_writer_p (tree g, tree fn)
+native_reads_param_p (const char *name, unsigned i)
 {
-  if (!fn || !DECL_NAME (fn) || !TREE_VALUE (g))
-    return false;
-  const char *name = IDENTIFIER_POINTER (DECL_NAME (fn));
-  size_t len = strlen (name);
-  const char *s = TREE_STRING_POINTER (TREE_VALUE (g));
-  while (*s)
-    {
-      const char *e = strchr (s, ',');
-      size_t n = e ? (size_t) (e - s) : strlen (s);
-      if (n == len && memcmp (s, name, n) == 0)
-	return true;
-      if (!e)
-	break;
-      s = e + 1;
-    }
+  static const struct { const char *name; unsigned i; } t[] = {
+    { "copy_page", 1 }, { "copy_page_regs", 1 },
+  };
+  for (size_t k = 0; k < ARRAY_SIZE (t); k++)
+    if (t[k].i == i && strcmp (t[k].name, name) == 0)
+      return true;
   return false;
 }
 
 /* The test of a store at native address ADDR by the current function.  */
 static tree
-grp_guard_addr (tree addr, location_t loc)
+grp_guard_addr (tree addr, location_t loc, tree size = NULL_TREE)
 {
   init_grp_decls ();
   tree a = save_expr (fold_convert (size_type_node, addr));
@@ -4426,10 +5328,33 @@ grp_guard_addr (tree addr, location_t loc)
   tree in = fold_build2 (LT_EXPR, integer_type_node,
 			 fold_build2 (MINUS_EXPR, size_type_node, a, lo),
 			 fold_build2 (MINUS_EXPR, size_type_node, hi, lo));
-  const char *fn = IDENTIFIER_POINTER (DECL_NAME (current_function_decl));
+  /* Kernel mode (task #140): what a group owns is not one section --
+     the kernel runtime knows the owner of the memory at an address (a
+     grouped variable; a page of the page cache) once it is up
+     (tzd_reach_on).  */
+  if (flag_tzd_kernel)
+    /* A kernel address (the upper half): not a per-CPU offset, not an
+       address of user space.  The address comes first: A is evaluated
+       here for the store that follows too, on every path.  */
+    in = fold_build2 (TRUTH_ANDIF_EXPR, integer_type_node,
+		      fold_build2 (LT_EXPR, integer_type_node,
+				   fold_convert (ssizetype, a),
+				   build_zero_cst (ssizetype)),
+		      fold_build2 (NE_EXPR, integer_type_node,
+				   reach_on_ref (),
+				   build_zero_cst (long_unsigned_type_node)));
   tree call = build_call_expr_loc (loc, grp_store_decl, 2,
 				   fold_convert (const_ptr_type_node, a),
-				   build_string_literal (strlen (fn) + 1, fn));
+				   who_addr ());
+  /* Kernel mode (task #142): a group may own a part of an object (some
+     members of each object of a slab cache).  A store wider than a
+     word -- an assignment of a struct -- names all its bytes.  */
+  if (flag_tzd_kernel && size
+      && !(tree_fits_uhwi_p (size) && tree_to_uhwi (size) <= 8))
+    call = build_call_expr_loc (loc, grp_range_decl, 3,
+				fold_convert (const_ptr_type_node, a),
+				fold_convert (size_type_node, size),
+				who_addr ());
   return build3 (COND_EXPR, void_type_node, in, call, build_empty_stmt (loc));
 }
 
@@ -4452,11 +5377,21 @@ grp_store_guard (tree *lp, location_t loc)
 	return NULL_TREE;
       if (tree g = grp_of (b))
 	{
-	  if (!grp_writer_p (g, current_function_decl))
-	    error_at (loc, "%qD writes %qD of group %qs, but is not one of "
-		      "its writers (task #79)", current_function_decl, b,
-		      TREE_STRING_POINTER (TREE_PURPOSE (g)));
-	  return NULL_TREE;
+	  const char *gn = TREE_STRING_POINTER (TREE_PURPOSE (g));
+	  int k = fn_group_kind (current_function_decl, gn);
+	  if (k & TZD_K_WRITER)
+	    return NULL_TREE;
+	  if (!(k & TZD_K_ONETIME))
+	    {
+	      error_at (loc, "%qD writes %qD of group %qs, but the group "
+			"does not name it (task #79)", current_function_decl,
+			b, gn);
+	      return NULL_TREE;
+	    }
+	  /* A onetime function: it holds the group only when a holder
+	     called it, which the run time knows.  */
+	  TREE_ADDRESSABLE (b) = 1;
+	  return grp_guard_addr (build_fold_addr_expr_loc (loc, b), loc);
 	}
       if (!DECL_EXTERNAL (b))
 	return NULL_TREE;   /* defined here without a group */
@@ -4475,8 +5410,9 @@ grp_store_guard (tree *lp, location_t loc)
       while (handled_component_p (bb))
 	bb = TREE_OPERAND (bb, 0);
       addr = TREE_OPERAND (bb, 0);
+      return grp_guard_addr (addr, loc);
     }
-  return grp_guard_addr (addr, loc);
+  return grp_guard_addr (addr, loc, TYPE_SIZE_UNIT (TREE_TYPE (l)));
 }
 
 /* Prepend GUARD (or nothing) to the value of E.  */
@@ -4492,17 +5428,22 @@ grp_prepend (tree guard, ex e)
   return out;
 }
 
+static void grp_mark_var (tree, const char *, const char *, const char *,
+			  location_t, location_t);
+
 /* Apply annotation AN to variable VAR (parse_declaration).  */
 static void
 grp_apply_annot (tzd_annot *an, tree var, location_t loc, bool file_scope)
 {
-  const char *group = NULL, *writers = NULL;
+  const char *group = NULL, *writers = NULL, *onetime = NULL;
   for (unsigned i = 0; i < an->n; i++)
     {
       if (strcmp (an->key[i], "group") == 0 && an->val[i] && !group)
 	group = an->val[i];
       else if (strcmp (an->key[i], "writer") == 0 && an->val[i] && !writers)
 	writers = an->val[i];
+      else if (strcmp (an->key[i], "onetime") == 0 && an->val[i] && !onetime)
+	onetime = an->val[i];
       else
 	{
 	  error_at (an->loc, "unknown or repeated key %qs in a %<@tzd%> "
@@ -4512,25 +5453,20 @@ grp_apply_annot (tzd_annot *an, tree var, location_t loc, bool file_scope)
     }
   if (!group)
     {
-      error_at (an->loc, "%<writer=%> needs %<group=%> (task #79)");
+      error_at (an->loc, "%<writer=%> and %<onetime=%> need %<group=%> "
+		"(task #79)");
       return;
     }
-  for (const char *q = group; *q; q++)
-    if (!ISALNUM (*q) && *q != '_')
-      {
-	error_at (an->loc, "group name %qs: letters, digits and %<_%> only",
-		  group);
-	return;
-      }
-  if (writers)
-    for (const char *q = writers; *q; q++)
-      if (!ISALNUM (*q) && *q != '_'
-	  && !(*q == ',' && q != writers && q[1] && q[1] != ','))
-	{
-	  error_at (an->loc, "writers %qs: function names separated by "
-		    "%<,%>", writers);
-	  return;
-	}
+  (void) file_scope;
+  grp_mark_var (var, group, writers, onetime, loc, an->loc);
+}
+
+/* VAR belongs to GROUP (WRITERS, ONETIME: the lists the annotation at
+   AN_LOC gave, or NULL).  */
+static void
+grp_mark_var (tree var, const char *group, const char *writers,
+	      const char *onetime, location_t loc, location_t an_loc)
+{
   if (!VAR_P (var) || !TREE_STATIC (var) || DECL_EXTERNAL (var)
       || DECL_THREAD_LOCAL_P (var))
     {
@@ -4544,34 +5480,620 @@ grp_apply_annot (tzd_annot *an, tree var, location_t loc, bool file_scope)
 		var);
       return;
     }
-  if (flag_tzd_kernel)
-    {
-      sorry_at (loc, "write groups in kernel mode (task #79, not yet)");
-      return;
-    }
   if (flag_tzd_delegate_unit)
     {
       error_at (loc, "a %<-ftzd-delegate-unit%> unit cannot declare a write "
 		"group (task #79)");
       return;
     }
-  (void) file_scope;
+  /* One list of writers and one of onetime names per group in the
+     unit (tzd_group_lists).  */
+  if (!tzd_group_lists (group, writers, onetime, an_loc, &writers,
+			&onetime))
+    return;
+  if (flag_tzd_kernel)
+    {
+      /* Kernel mode (task #142): the variable stays in its section
+	 (the kernel gives sections a meaning: read-only after the
+	 start, freed after the start, ...); the runtime finds the
+	 owner of an address in the table of the descriptors.  A
+	 per-CPU variable is a template: the copies the kernel makes
+	 are elsewhere, and the descriptor would not name them.  */
+      const char *sec = DECL_SECTION_NAME (var);
+      if (sec && strncmp (sec, ".data..percpu", 13) == 0)
+	{
+	  error_at (loc, "%qD is a per-CPU variable: it cannot take a "
+		    "group (task #142)", var);
+	  return;
+	}
+    }
   tree g = build_tree_list (build_string (strlen (group) + 1, group),
-			    writers ? build_string (strlen (writers) + 1,
-						    writers)
-				    : NULL_TREE);
+			    NULL_TREE);
   DECL_ATTRIBUTES (var) = tree_cons (get_identifier ("tzd group"), g,
 				     DECL_ATTRIBUTES (var));
-  set_decl_section_name (var, "tzd_grp");
+  if (!flag_tzd_kernel)
+    {
+      set_decl_section_name (var, "tzd_grp");
+      if (DECL_ALIGN (var) < 128)
+	SET_DECL_ALIGN (var, 128);
+    }
   /* Kept even if unused here: the descriptor refers to it.  */
   DECL_PRESERVE_P (var) = 1;
   TREE_USED (var) = 1;
-  if (DECL_ALIGN (var) < 128)
-    SET_DECL_ALIGN (var, 128);
   vec_safe_push (grp_vars, var);
 }
 
-/* Section tzd_grpd: {address, "G:F1,F2", size} for each grouped variable
+/* Section tzd_grps: "G:N1,N2;M1" (writers; onetime) for each group of
+   the unit, one copy per distinct text in the program (COMDAT).  The
+   link (bin/tzd) and the start-up (libc2d reach.c: tzd_grp_check) refuse
+   a program in which one group has two different lists (task #116).  */
+static void
+emit_grp_strings (void)
+{
+  /* Kernel mode: the lists are in one unit (`// @tzd unit=groups`).  */
+  if (flag_tzd_kernel && !tzd_groups_unit)
+    return;
+  const char *g, *w, *o;
+  for (int i = 0; tzd_group_entry (i, &g, &w, &o); i++)
+    {
+      char *text = concat (g, ":", w ? w : "", o ? ";" : "", o ? o : "",
+			   NULL);
+      unsigned h = 5381;
+      for (const char *q = text; *q; q++)
+	h = h * 33 + (unsigned char) *q;
+      char *gm = xstrdup (g);
+      for (char *q = gm; *q; q++)
+	if (!ISALNUM (*q))
+	  *q = '_';
+      char *sym = xasprintf ("__tzd_grps_%s_%08x", gm, h);
+      free (gm);
+      tree str = build_string (strlen (text) + 1, text);
+      tree at = build_array_type (char_type_node,
+				  build_index_type (size_int (strlen (text))));
+      TREE_TYPE (str) = at;
+      tree d = build_decl (BUILTINS_LOCATION, VAR_DECL, get_identifier (sym),
+			   at);
+      TREE_STATIC (d) = 1;
+      TREE_PUBLIC (d) = 1;
+      TREE_READONLY (d) = 1;
+      DECL_ARTIFICIAL (d) = 1;
+      TREE_USED (d) = 1;
+      DECL_PRESERVE_P (d) = 1;
+      DECL_INITIAL (d) = str;
+      SET_DECL_ALIGN (d, BITS_PER_UNIT);
+      DECL_USER_ALIGN (d) = 1;
+      make_decl_one_only (d, DECL_ASSEMBLER_NAME (d));
+      set_decl_section_name (d, "tzd_grps");
+      DECL_VISIBILITY (d) = VISIBILITY_HIDDEN;
+      DECL_VISIBILITY_SPECIFIED (d) = 1;
+      rest_of_decl_compilation (d, 1, 0);
+      free (sym);
+      free (text);
+    }
+}
+
+/* A table of N records of ET (a record of pointer-sized fields) in
+   section SEC, kept whether used or not.  */
+static void
+emit_rec_table (const char *sym, const char *sec, tree et,
+		vec<constructor_elt, va_gc> *v, unsigned n)
+{
+  tree at = build_array_type (et, build_index_type (size_int (n - 1)));
+  tree init = build_constructor (at, v);
+  TREE_CONSTANT (init) = TREE_STATIC (init) = 1;
+  tree d = build_decl (BUILTINS_LOCATION, VAR_DECL, get_identifier (sym), at);
+  TREE_STATIC (d) = 1;
+  TREE_PUBLIC (d) = 0;
+  /* The kernel's link script names no section of ours: a read-only one
+     would land in the gap after the kernel's read-only data, which the
+     kernel gives back once it has started.  As data it stays (the
+     runtime keeps what it joined from the tables read-only itself).  */
+  TREE_READONLY (d) = !flag_tzd_kernel;
+  DECL_ARTIFICIAL (d) = 1;
+  TREE_USED (d) = 1;
+  DECL_PRESERVE_P (d) = 1;
+  SET_DECL_ALIGN (d, 64);
+  DECL_USER_ALIGN (d) = 1;
+  DECL_INITIAL (d) = init;
+  set_decl_section_name (d, sec);
+  rest_of_decl_compilation (d, 1, 0);
+}
+
+/* Section tzd_gl: { group, name, kind } for each name in the lists of
+   the unit's groups (task #120).  */
+static void
+emit_gl_table (void)
+{
+  if (flag_tzd_kernel && !tzd_groups_unit)
+    return;
+  tree et = tzd_mrec_type (void_type_node);   /* {ptr, ptr, size_t} */
+  vec<constructor_elt, va_gc> *v = NULL;
+  unsigned n = 0;
+  const char *g, *w, *o;
+  for (int i = 0; tzd_group_entry (i, &g, &w, &o); i++)
+    for (int kind = TZD_K_WRITER; kind <= TZD_K_ONETIME; kind++)
+      for (const char *t = kind == TZD_K_WRITER ? w : o; t && *t; )
+	{
+	  size_t len = strcspn (t, ",");
+	  char *one = xstrndup (t, len);
+	  vec<constructor_elt, va_gc> *e = NULL;
+	  CONSTRUCTOR_APPEND_ELT (e, mp_field (et, 0),
+				  fold_convert (TREE_TYPE (mp_field (et, 0)),
+						name_id (g)));
+	  CONSTRUCTOR_APPEND_ELT (e, mp_field (et, 1),
+				  fold_convert (ptr_type_node, name_id (one)));
+	  CONSTRUCTOR_APPEND_ELT (e, mp_field (et, 2),
+				  build_int_cst (size_type_node, kind));
+	  tree c = build_constructor (et, e);
+	  TREE_CONSTANT (c) = TREE_STATIC (c) = 1;
+	  CONSTRUCTOR_APPEND_ELT (v, size_int (n), c);
+	  n++;
+	  free (one);
+	  t += len;
+	  if (*t == ',')
+	    t++;
+	}
+  if (n)
+    emit_rec_table ("__tzd_gl_tab", "tzd_gl", et, v, n);
+}
+
+/* The member NAME of struct or union ST, looked for as C does: a
+   member of an unnamed struct or union member is a member of ST.
+   *OFF is the place of ST in the object on entry and the place of the
+   struct the member was found in (*CTX) on return.  */
+static tree
+fields_member (tree st, const char *name, unsigned HOST_WIDE_INT *off,
+	       tree *ctx)
+{
+  for (tree fd = TYPE_FIELDS (st); fd; fd = DECL_CHAIN (fd))
+    {
+      if (TREE_CODE (fd) != FIELD_DECL)
+	continue;
+      if (DECL_NAME (fd))
+	{
+	  if (strcmp (IDENTIFIER_POINTER (DECL_NAME (fd)), name) == 0)
+	    {
+	      *ctx = st;
+	      return fd;
+	    }
+	}
+      else if (RECORD_OR_UNION_TYPE_P (TREE_TYPE (fd))
+	       && COMPLETE_TYPE_P (TREE_TYPE (fd))
+	       && tree_fits_uhwi_p (byte_position (fd)))
+	{
+	  unsigned HOST_WIDE_INT o = *off + tree_to_uhwi (byte_position (fd));
+	  tree r = fields_member (TREE_TYPE (fd), name, &o, ctx);
+	  if (r)
+	    {
+	      *off = o;
+	      return r;
+	    }
+	}
+    }
+  return NULL_TREE;
+}
+
+/* `fields=TYPE.PATH` or `fields=TYPE.PATH..LAST` (tasks #142, #151).
+   PATH is a member, or members that are structs down to a member
+   (TYPE.a.b: member b of member a); a member of an unnamed struct or
+   union is named as in C.  LAST is a member of the same struct as the
+   last name of PATH.  Gives the struct the two members are in (*CTX),
+   its place in an object of TYPE (*BASE), the members (*FF, *LF) and
+   the named structs on the way (TYPES).  False: no such members.  */
+static bool
+fields_resolve (const char *f, tree *ctx, unsigned HOST_WIDE_INT *base,
+		tree *ff, tree *lf, auto_vec<tree> *types)
+{
+  const char *dot = strchr (f, '.');
+  const char *dd = strstr (dot + 1, "..");
+  char *tn = xstrndup (f, dot - f);
+  char *path = dd ? xstrndup (dot + 1, dd - dot - 1) : xstrdup (dot + 1);
+  const char *last = dd ? dd + 2 : NULL;
+  tree t = tzd_lookup_tag (get_identifier (tn), false);
+  bool ok = t && RECORD_OR_UNION_TYPE_P (t) && COMPLETE_TYPE_P (t);
+  tree cur = t;
+  *base = 0;
+  *ctx = *ff = *lf = NULL_TREE;
+  if (ok)
+    types->safe_push (t);
+  for (char *c = path; ok && c; )
+    {
+      char *e = strchr (c, '.');
+      if (e)
+	*e = 0;
+      tree fd = fields_member (cur, c, base, ctx);
+      if (!fd)
+	ok = false;
+      else if (e)
+	{
+	  /* On the way down: a member that is a struct.  */
+	  if (!RECORD_OR_UNION_TYPE_P (TREE_TYPE (fd))
+	      || !COMPLETE_TYPE_P (TREE_TYPE (fd))
+	      || !tree_fits_uhwi_p (byte_position (fd)))
+	    ok = false;
+	  else
+	    {
+	      *base += tree_to_uhwi (byte_position (fd));
+	      cur = TREE_TYPE (fd);
+	      types->safe_push (cur);
+	    }
+	}
+      else
+	*ff = fd;
+      c = e ? e + 1 : NULL;
+    }
+  if (ok && last)
+    {
+      for (tree fd = TYPE_FIELDS (*ctx); fd; fd = DECL_CHAIN (fd))
+	if (TREE_CODE (fd) == FIELD_DECL && DECL_NAME (fd)
+	    && strcmp (IDENTIFIER_POINTER (DECL_NAME (fd)), last) == 0)
+	  *lf = fd;
+      if (!*lf)
+	ok = false;
+    }
+  else if (ok)
+    *lf = *ff;
+  free (tn);
+  free (path);
+  return ok;
+}
+
+/* Section tzd_mem (kernel mode, the groups unit): { memory, group, part }
+   for each `// @tzd memory=NAME group=G` -- the memory the kernel
+   runtime knows as NAME (its text) belongs to group G (task #140);
+   PART is 0 for all of it, or the bytes of each object that
+   `fields=` names (task #142).  */
+static void
+emit_mem_table (void)
+{
+  if (!flag_tzd_kernel || !tzd_groups_unit)
+    return;
+  tree et = tzd_mrec_type (void_type_node);   /* {ptr, ptr, size_t} */
+  vec<constructor_elt, va_gc> *v = NULL;
+  unsigned n = 0;
+  const char *m, *g, *f;
+  location_t ml;
+  for (int i = 0; tzd_memory_entry (i, &m, &g, &f, &ml); i++)
+    {
+      /* fields=TYPE.FIRST..LAST: the bytes of each object from member
+	 FIRST to the end of member LAST, as LOW | HIGH << 32 (0: the
+	 whole object).  The unit of the groups includes the header
+	 that defines TYPE.  */
+      unsigned HOST_WIDE_INT part = 0;
+      if (f)
+	{
+	  tree cx, ff, lf;
+	  unsigned HOST_WIDE_INT base;
+	  auto_vec<tree> types;
+	  if (!fields_resolve (f, &cx, &base, &ff, &lf, &types)
+	      || DECL_BIT_FIELD (ff) || DECL_BIT_FIELD (lf)
+	      || !tree_fits_uhwi_p (byte_position (ff))
+	      || !tree_fits_uhwi_p (byte_position (lf))
+	      || !DECL_SIZE_UNIT (lf)
+	      || !tree_fits_uhwi_p (DECL_SIZE_UNIT (lf)))
+	    {
+	      error_at (ml, "%<fields=%s%>: the unit of the groups knows no "
+			"complete struct or union with these members, both "
+			"in the same struct (include its header there; "
+			"tasks #142, #151)", f);
+	      continue;
+	    }
+	  unsigned HOST_WIDE_INT lo = base + tree_to_uhwi (byte_position (ff));
+	  unsigned HOST_WIDE_INT hi = base + tree_to_uhwi (byte_position (lf))
+				      + tree_to_uhwi (DECL_SIZE_UNIT (lf));
+	  if (hi <= lo || hi >= (HOST_WIDE_INT_1U << 32))
+	    {
+	      error_at (ml, "%<fields=%s%>: the last member comes before "
+			"the first", f);
+	      continue;
+	    }
+	  part = lo | (hi << 32);
+	}
+      vec<constructor_elt, va_gc> *e = NULL;
+      CONSTRUCTOR_APPEND_ELT (e, mp_field (et, 0),
+			      fold_convert (TREE_TYPE (mp_field (et, 0)),
+					    build_string_literal
+					      (strlen (m) + 1, m)));
+      CONSTRUCTOR_APPEND_ELT (e, mp_field (et, 1),
+			      fold_convert (ptr_type_node, name_id (g)));
+      CONSTRUCTOR_APPEND_ELT (e, mp_field (et, 2),
+			      build_int_cstu (size_type_node, part));
+      tree c = build_constructor (et, e);
+      TREE_CONSTANT (c) = TREE_STATIC (c) = 1;
+      CONSTRUCTOR_APPEND_ELT (v, size_int (n), c);
+      n++;
+    }
+  if (n)
+    emit_rec_table ("__tzd_mem_tab", "tzd_mem", et, v, n);
+}
+
+/* The flow records of the unit of the groups (kernel mode, task #144;
+   tzd-pass.cc, record g): which memory belongs to which group, in the
+   terms of the records -- for the search that lists the functions that
+   write it and that the group does not name (bin/tzd-flow).  */
+extern bool tzd_flow_on_p (void);
+extern void tzd_flow_note (const char *);
+extern const char *tzd_type_name (tree);
+static void
+flow_seed (const char *g, const char *kind, const char *a, const char *b)
+{
+  char *line = concat ("g ", g, " ", kind, a, b ? "." : "", b ? b : "", NULL);
+  for (char *q = line + 2 + strlen (g) + 1; *q; q++)
+    if (ISSPACE (*q))
+      *q = '_';
+  tzd_flow_note (line);
+  free (line);
+}
+
+/* `// @tzd kept=TYPE.FIELD group=G` (task #144), in the unit of the
+   groups: the member is a pointer with no type; with the flow records
+   on, record h G D:TYPE.FIELD tells the search.  */
+static void
+kept_members (void)
+{
+  const char *k, *g;
+  location_t loc;
+  for (int i = 0; tzd_kept_entry (i, &k, &g, &loc); i++)
+    {
+      const char *dot = strchr (k, '.');
+      char *tn = xstrndup (k, dot - k);
+      tree t = tzd_lookup_tag (get_identifier (tn), false);
+      tree fd = NULL_TREE;
+      if (t && RECORD_OR_UNION_TYPE_P (t) && COMPLETE_TYPE_P (t))
+	for (fd = TYPE_FIELDS (t); fd; fd = DECL_CHAIN (fd))
+	  if (TREE_CODE (fd) == FIELD_DECL && DECL_NAME (fd)
+	      && strcmp (IDENTIFIER_POINTER (DECL_NAME (fd)), dot + 1) == 0)
+	    break;
+      const char *sn = fd ? tzd_type_name (t) : NULL;
+      if (!fd || !sn)
+	error_at (loc, "%<kept=%s%>: the unit of the groups knows no "
+		  "struct or union %qs with a member %qs (include its "
+		  "header in the unit)", k, tn, dot + 1);
+      else if (TREE_CODE (TREE_TYPE (fd)) != POINTER_TYPE
+	       || !VOID_TYPE_P (TREE_TYPE (TREE_TYPE (fd))))
+	error_at (loc, "%<kept=%s%>: the member is not a pointer with no "
+		  "type (void *): the search follows a pointer through "
+		  "it, nothing to state", k);
+      else if (tzd_flow_on_p ())
+	{
+	  char *line = concat ("h ", g, " D:", sn, ".", dot + 1, NULL);
+	  for (char *q = line + 2 + strlen (g) + 1; *q; q++)
+	    if (ISSPACE (*q))
+	      *q = '_';
+	  tzd_flow_note (line);
+	  free (line);
+	}
+      free (tn);
+    }
+}
+
+static void
+emit_flow_seeds (void)
+{
+  if (!flag_tzd_kernel || !tzd_groups_unit)
+    return;
+  kept_members ();
+  if (!tzd_flow_on_p ())
+    return;
+  const char *m, *g, *f, *v;
+  location_t ml;
+  for (int i = 0; tzd_var_entry (i, &v, &g); i++)
+    flow_seed (g, "&Y:", v, NULL);
+  for (int i = 0; tzd_memory_entry (i, &m, &g, &f, &ml); i++)
+    {
+      if (!f)
+	{
+	  flow_seed (g, "M:", m, NULL);
+	  continue;
+	}
+      /* The members FIRST to LAST, named as the flow records of the
+	 stores name them (flow_field): by the struct they are in, or,
+	 in a struct without a name, by where the member is written.
+	 A store of a whole struct on the way is a store into them.  */
+      tree cx, ff, lf;
+      unsigned HOST_WIDE_INT base;
+      auto_vec<tree> types;
+      if (!fields_resolve (f, &cx, &base, &ff, &lf, &types))
+	continue;
+      unsigned ix;
+      tree ty;
+      FOR_EACH_VEC_ELT (types, ix, ty)
+	if (const char *sn = tzd_type_name (ty))
+	  flow_seed (g, "&T:", sn, NULL);
+      auto seed_fd = [&] (tree st, tree fd)
+	{
+	  const char *sn = tzd_type_name (st);
+	  char *at = NULL, *un = NULL;
+	  if (!sn)
+	    {
+	      expanded_location x
+		= expand_location (DECL_SOURCE_LOCATION (fd));
+	      sn = at = xasprintf ("@%s:%d",
+				   x.file ? lbasename (x.file) : "?",
+				   x.line);
+	    }
+	  const char *fn = DECL_NAME (fd)
+			   ? IDENTIFIER_POINTER (DECL_NAME (fd)) : NULL;
+	  if (!fn)
+	    fn = un = xasprintf ("@%lu", (unsigned long)
+				 tree_to_uhwi (bit_position (fd)));
+	  flow_seed (g, "&D:", sn, fn);
+	  free (at);
+	  free (un);
+	};
+      hash_set<tree> seeded;
+      bool in = false;
+      for (tree fd = TYPE_FIELDS (cx); fd; fd = DECL_CHAIN (fd))
+	{
+	  if (TREE_CODE (fd) != FIELD_DECL)
+	    continue;
+	  if (fd == ff)
+	    in = true;
+	  if (in)
+	    {
+	      seed_fd (cx, fd);
+	      seeded.add (fd);
+	    }
+	  if (fd == lf)
+	    break;
+	}
+      /* Members that share bytes with FIRST..LAST through a union (an
+	 RCU link laid over two members, say): a store into one of them
+	 changes the group's bytes, so it is a store into the group's
+	 memory.  They are found by their place in the object: every
+	 member that overlaps the bytes and is not a struct on the way
+	 down to FIRST.  */
+      HOST_WIDE_INT lsz = int_size_in_bytes (TREE_TYPE (lf));
+      if (types.length () == 0 || lsz <= 0
+	  || !tree_fits_uhwi_p (byte_position (ff))
+	  || !tree_fits_uhwi_p (byte_position (lf)))
+	continue;
+      unsigned HOST_WIDE_INT lo = base + tree_to_uhwi (byte_position (ff));
+      unsigned HOST_WIDE_INT hi = base + tree_to_uhwi (byte_position (lf))
+				  + lsz;
+      auto on_way = [&] (tree t)
+	{
+	  if (TYPE_MAIN_VARIANT (t) == TYPE_MAIN_VARIANT (cx))
+	    return true;
+	  unsigned k;
+	  tree w;
+	  FOR_EACH_VEC_ELT (types, k, w)
+	    if (TYPE_MAIN_VARIANT (w) == TYPE_MAIN_VARIANT (t))
+	      return true;
+	  return false;
+	};
+      std::function<void (tree, unsigned HOST_WIDE_INT)> walk
+	= [&] (tree st, unsigned HOST_WIDE_INT off)
+	{
+	  for (tree fd = TYPE_FIELDS (st); fd; fd = DECL_CHAIN (fd))
+	    {
+	      if (TREE_CODE (fd) != FIELD_DECL
+		  || !tree_fits_uhwi_p (byte_position (fd)))
+		continue;
+	      tree ft = TREE_TYPE (fd);
+	      HOST_WIDE_INT sz = int_size_in_bytes (ft);
+	      unsigned HOST_WIDE_INT fo
+		= off + tree_to_uhwi (byte_position (fd));
+	      if (sz <= 0 || fo >= hi || fo + sz <= lo)
+		continue;
+	      if (RECORD_OR_UNION_TYPE_P (ft) && COMPLETE_TYPE_P (ft)
+		  && (!DECL_NAME (fd) || on_way (ft)))
+		walk (ft, fo);
+	      else if (!seeded.contains (fd))
+		{
+		  seed_fd (st, fd);
+		  seeded.add (fd);
+		}
+	    }
+	};
+      walk (types[0], 0);
+    }
+}
+
+/* Section tzd_nm: { name, function, how, where } for the names of the
+   functions defined in the unit that a group may name: HOW 1 for the
+   function's own name (WHERE: the place of its definition -- one name
+   is one function in the program, or one definition compiled in
+   several units), 2 for a group name given to it (task #120).  */
+static void
+emit_nm_table (void)
+{
+  unsigned nf = vec_safe_length (nm_fns);
+  if (nf == 0)
+    return;
+  tree et = make_node (RECORD_TYPE);
+  tree fs[4];
+  for (int i = 0; i < 4; i++)
+    {
+      static const char *const nms[4] = { "name", "fn", "how", "where" };
+      fs[i] = build_decl (BUILTINS_LOCATION, FIELD_DECL,
+			  get_identifier (nms[i]),
+			  i == 2 ? size_type_node : const_ptr_type_node);
+      DECL_CONTEXT (fs[i]) = et;
+      if (i)
+	DECL_CHAIN (fs[i - 1]) = fs[i];
+    }
+  TYPE_FIELDS (et) = fs[0];
+  layout_type (et);
+  vec<constructor_elt, va_gc> *v = NULL;
+  unsigned n = 0;
+  auto add = [&] (tree fn, const char *name, int how, tree where)
+    {
+      vec<constructor_elt, va_gc> *e = NULL;
+      CONSTRUCTOR_APPEND_ELT (e, fs[0], name_id (name));
+      CONSTRUCTOR_APPEND_ELT (e, fs[1],
+			      fold_convert (const_ptr_type_node,
+					    build_fold_addr_expr (fn)));
+      CONSTRUCTOR_APPEND_ELT (e, fs[2], build_int_cst (size_type_node, how));
+      CONSTRUCTOR_APPEND_ELT (e, fs[3], where);
+      tree c = build_constructor (et, e);
+      TREE_CONSTANT (c) = TREE_STATIC (c) = 1;
+      CONSTRUCTOR_APPEND_ELT (v, size_int (n), c);
+      n++;
+    };
+  for (unsigned i = 0; i < nf; i++)
+    {
+      tree fn = (*nm_fns)[i];
+      /* A static inline function of a header that the unit never uses
+	 has no code here: no record (the record would make the compiler
+	 emit it, in every unit that sees the header).  */
+      if (!TREE_PUBLIC (fn) && DECL_DECLARED_INLINE_P (fn) && !TREE_USED (fn)
+	  && !DECL_PRESERVE_P (fn))
+	continue;
+      const char *name = IDENTIFIER_POINTER (DECL_NAME (fn));
+      expanded_location xl = expand_location (DECL_SOURCE_LOCATION (fn));
+      /* The place is the file itself, not the way the unit spelled its
+	 path: a header that one unit includes as "internal.h" and another
+	 as "../mm/internal.h" is one file, and its function one function.  */
+      char *real = xl.file ? lrealpath (xl.file) : NULL;
+      char *where = xasprintf ("%s:%d", real ? real : "?", xl.line);
+      free (real);
+      unsigned h1 = 5381, h2 = 0x811c9dc5;
+      for (const char *q = where; *q; q++)
+	{
+	  h1 = h1 * 33 + (unsigned char) *q;
+	  h2 = (h2 ^ (unsigned char) *q) * 16777619u;
+	}
+      char key[24];
+      sprintf (key, "%08x%08x", h1, h2);
+      tree wid = one_copy_string ("__tzd_loc_", key, where);
+      free (where);
+      add (fn, name, 1, wid);
+      for (const char *t = tzd_fn_tags (name); t && *t; )
+	{
+	  size_t len = strcspn (t, ",");
+	  char *one = xstrndup (t, len);
+	  add (fn, one, 2, null_pointer_node);
+	  free (one);
+	  t += len;
+	  if (*t == ',')
+	    t++;
+	}
+    }
+  if (n == 0)
+    return;
+  emit_rec_table ("__tzd_nm_tab", "tzd_nm", et, v, n);
+}
+
+/* Names are unique: a group name given to functions is not also the
+   own name of a function that was not given it (the list would name
+   that function too).  */
+static void
+check_names (void)
+{
+  for (unsigned i = 0; i < vec_safe_length (nm_fns); i++)
+    {
+      tree fn = (*nm_fns)[i];
+      const char *name = IDENTIFIER_POINTER (DECL_NAME (fn));
+      if (tzd_given_name_p (name)
+	  && !tzd_name_in_list_p (tzd_fn_tags (name), name))
+	error_at (DECL_SOURCE_LOCATION (fn), "%qs is a group name given to "
+		  "functions and the name of function %qD, which was not "
+		  "given it: names are unique (task #120)", name, fn);
+    }
+}
+
+/* Section tzd_grpd: {address, group, size} for each grouped variable
    of the unit, in the 24-byte record layout (libc2d group.c).  */
 static void
 emit_grp_table (void)
@@ -4587,17 +6109,12 @@ emit_grp_table (void)
       tree var = (*grp_vars)[i];
       tree g = grp_of (var);
       const char *gn = TREE_STRING_POINTER (TREE_PURPOSE (g));
-      const char *wn = TREE_VALUE (g) ? TREE_STRING_POINTER (TREE_VALUE (g))
-		       : "";
-      char *spec = ACONCAT ((gn, ":", wn, NULL));
       vec<constructor_elt, va_gc> *e = NULL;
       CONSTRUCTOR_APPEND_ELT (e, mp_field (et, 0),
 			      fold_convert (TREE_TYPE (mp_field (et, 0)),
 					    build_fold_addr_expr (var)));
       CONSTRUCTOR_APPEND_ELT (e, mp_field (et, 1),
-			      fold_convert (ptr_type_node,
-					    build_string_literal
-					      (strlen (spec) + 1, spec)));
+			      fold_convert (ptr_type_node, name_id (gn)));
       CONSTRUCTOR_APPEND_ELT (e, mp_field (et, 2),
 			      fold_convert (size_type_node,
 					    DECL_SIZE_UNIT (var)));
@@ -4611,7 +6128,9 @@ emit_grp_table (void)
 		       get_identifier ("__tzd_grpd_tab"), at);
   TREE_STATIC (d) = 1;
   TREE_PUBLIC (d) = 0;
-  TREE_READONLY (d) = 1;
+  /* Kernel mode: data (a read-only orphan section would land in the
+     gap the kernel frees after the start; see emit_rec_table).  */
+  TREE_READONLY (d) = !flag_tzd_kernel;
   DECL_ARTIFICIAL (d) = 1;
   TREE_USED (d) = 1;
   DECL_PRESERVE_P (d) = 1;
@@ -4839,6 +6358,13 @@ asm_operands (bool outputs, tree *post, int *count)
 	      tree base = asm_temp (ptr_type_node, cur.pb, loc);
 	      tree size = asm_temp (size_type_node, cur.ps, loc);
 	      tree r = asm_temp (raw, strchr (cs, '+') ? cur.pa : NULL_TREE, loc);
+	      /* Kernel mode (task #140): the assembly may write through a
+		 pointer it is given ("+D" (to) of a rep movs): tested with
+		 this function's name, at the address given.  */
+	      if (flag_tzd_kernel && strchr (cs, '+') && grp_active_p ()
+		  && !TYPE_READONLY (TZD_MPTR_TARGET (e.type))
+		  && TREE_CODE (TZD_MPTR_TARGET (e.type)) != FUNCTION_TYPE)
+		add_stmt_tzd (grp_guard_addr (r, loc));
 	      ex nv = mk_parts (e.type, r, base, size);
 	      if (flag_tzd_kernel)
 		{
@@ -4879,6 +6405,10 @@ asm_operands (bool outputs, tree *post, int *count)
 	      op = e.t;
 	      if (mem)
 		mark_addressable_tree (op);
+	      /* Kernel mode (task #140): a memory output is a store.  */
+	      if (flag_tzd_kernel && mem && grp_active_p ())
+		if (tree g = grp_store_guard (&op, loc))
+		  add_stmt_tzd (g);
 	    }
 	}
       else
@@ -4928,10 +6458,22 @@ asm_operands (bool outputs, tree *post, int *count)
 		    native_from_asm (fd, loc);
 		}
 	      ex v = rvalue (e, loc);
+	      bool wr = (flag_tzd_kernel && !bad (v) && TZD_MPTR_P (v.type)
+			 && !TYPE_READONLY (TZD_MPTR_TARGET (v.type))
+			 && TREE_CODE (TZD_MPTR_TARGET (v.type))
+			    != FUNCTION_TYPE
+			 && grp_active_p ());
 	      if (!bad (v) && TZD_MPTR_P (v.type))
 		v = convert_to (v, build_pointer_type (TZD_MPTR_TARGET (v.type)),
 				loc);
 	      op = bad (v) ? error_mark_node : value (v);
+	      /* Kernel mode (task #140): a pointer to non-const handed to
+		 the assembly in a register may be written through.  */
+	      if (wr && !bad (v))
+		{
+		  op = save_expr (op);
+		  add_stmt_tzd (grp_guard_addr (op, loc));
+		}
 	    }
 	}
       list = chainon (list, build_tree_list (build_tree_list (name, cons),
@@ -5048,6 +6590,7 @@ enum storage { ST_NONE, ST_TYPEDEF, ST_EXTERN, ST_STATIC, ST_AUTO,
 
 struct dspec {
   enum storage st;
+  bool thr;      /* __thread / _Thread_local / thread_local (task #83) */
   bool inl;
   int quals;
   tree type;     /* struct/union/enum, typedef name, string */
@@ -5101,6 +6644,65 @@ static tree parse_type_name (void);
 static ex parse_string (void);
 static tree knr_promoted (tree);
 static ex member (ex e, tree id, location_t loc);
+
+/* Task #116: where a member's address keeps its parent's bounds by a
+   built-in rule, with no annotation naming it.  TZD_NOTE_IMPLICIT=1 in
+   the environment reports each such place (one line, to stderr, also
+   under -w), to list what an explicit `// @tzd member=` would
+   have to name.  Reported where the member's address is formed (&E, or
+   an array member decaying), not where it is only read or written.
+   Nothing else changes.  */
+static void
+note_implicit_bounds (const char *rule, tree st, tree id, location_t loc)
+{
+  static int on = -1;
+  static FILE *out;
+  if (on < 0)
+    {
+      /* A value that is a path (starts with '/'): append there instead
+	 of stderr (build logs get filtered and truncated).  */
+      const char *v = getenv ("TZD_NOTE_IMPLICIT");
+      on = v != NULL;
+      out = (v && v[0] == '/') ? fopen (v, "a") : NULL;
+      if (!out)
+	out = stderr;
+    }
+  if (!on || unevaluated)
+    return;
+  const char *tn = type_name_str (st);
+  expanded_location x = expand_location (loc);
+  fprintf (out, "tzd-implicit-bounds: %s: %s.%s at %s:%d in %s\n", rule,
+	   tn ? tn : "(anonymous)", IDENTIFIER_POINTER (id),
+	   x.file ? x.file : "?", x.line,
+	   current_function_decl && DECL_NAME (current_function_decl)
+	   ? IDENTIFIER_POINTER (DECL_NAME (current_function_decl)) : "-");
+  fflush (out);
+}
+
+/* walk_tree callback: an assignment, an increment or a call in a
+   __builtin_prefetch operand (calls TzD's own checks make do not count:
+   their functions are artificial).  */
+static tree
+prefetch_effect_r (tree *tp, int *, void *)
+{
+  switch (TREE_CODE (*tp))
+    {
+    case MODIFY_EXPR: case INIT_EXPR:
+    case PREINCREMENT_EXPR: case PREDECREMENT_EXPR:
+    case POSTINCREMENT_EXPR: case POSTDECREMENT_EXPR:
+    case VA_ARG_EXPR:
+      return *tp;
+    case CALL_EXPR:
+      {
+	tree fn = get_callee_fndecl (*tp);
+	if (!fn || !(DECL_ARTIFICIAL (fn) || fndecl_built_in_p (fn)))
+	  return *tp;
+	return NULL_TREE;
+      }
+    default:
+      return NULL_TREE;
+    }
+}
 static void parse_compound (tree *body, bool fn_body, bool capture = false,
 			    vec<tree> *spill = NULL);
 /* Statement expressions: nesting depth of compound statements, and the
@@ -5201,6 +6803,7 @@ static const char *const type_words[] = {
 static const char *const decl_words[] = {
   "typedef", "extern", "static", "auto", "register", "inline", "__inline",
   "__inline__", "_Noreturn", "__attribute__", "__attribute",
+  "__thread", "_Thread_local", "thread_local",
   "__extension__", "_Static_assert", 0
 };
 
@@ -5323,6 +6926,9 @@ parse_declspecs (dspec &ds)
       else if (strcmp (w, "static") == 0) ds.st = ST_STATIC;
       else if (strcmp (w, "auto") == 0) ds.st = ST_AUTO;
       else if (strcmp (w, "register") == 0) ds.st = ST_REGISTER;
+      else if (strcmp (w, "__thread") == 0 || strcmp (w, "_Thread_local") == 0
+	       || (strcmp (w, "thread_local") == 0 && t.kind == TZD_KEYWORD))
+	ds.thr = true;
       else if (strcmp (w, "inline") == 0 || strcmp (w, "__inline") == 0
 	       || strcmp (w, "__inline__") == 0)
 	ds.inl = true;
@@ -5773,6 +7379,8 @@ parse_struct (bool is_union)
 	continue;   /* empty member declaration (GNU C) */
       dspec ds;
       take_attr_layout ();
+      /* A `// @tzd` annotation right before the member (task #79).  */
+      tzd_annot *man = peek ().annot;
       parse_declspecs (ds);
       tree base = finish_declspecs (ds);
       attr_layout spec_lay = take_attr_layout ();
@@ -5842,6 +7450,57 @@ parse_struct (bool is_union)
 			    TYPE_QUALS (ft));
 		  tree f = build_decl (d.loc, FIELD_DECL, d.id, ft);
 		  DECL_CONTEXT (f) = type;
+		  if (man)
+		    {
+		      /* `// @tzd reach=...`: the member's declared reach
+			 (member_reach_spec; task #116).  One member per
+			 annotation.  */
+		      if (man->used)
+			error_at (man->loc, "an annotated declaration "
+				  "declares one member (task #79)");
+		      else
+			{
+			  /* `group=G [writer=N1,N2] [onetime=M1] reach=LIMIT`,
+			     in any order: the keys of a write group plus
+			     the reach.  */
+			  const char *g = NULL, *w = NULL, *o = NULL,
+				     *rc = NULL;
+			  bool bad = false;
+			  for (unsigned i = 0; i < man->n; i++)
+			    {
+			      const char **slot
+				= (strcmp (man->key[i], "group") == 0 ? &g
+				   : strcmp (man->key[i], "writer") == 0 ? &w
+				   : strcmp (man->key[i], "onetime") == 0 ? &o
+				   : strcmp (man->key[i], "reach") == 0 ? &rc
+				   : NULL);
+			      if (!slot || *slot || !man->val[i])
+				bad = true;
+			      else
+				*slot = man->val[i];
+			    }
+			  if (bad || !g || !rc)
+			    error_at (man->loc, "a %<@tzd%> annotation on a "
+				      "member is %<group=G writer=N1,N2 "
+				      "onetime=M1 reach=LIMIT%> (task #116)");
+			  else if (!d.id)
+			    error_at (man->loc,
+				      "%<reach=%> needs a named member");
+			  else if (!tzd_group_lists (g, w, o, man->loc, &w,
+						     &o))
+			    ;
+			  else
+			    {
+			      char *v = concat (rc, ";", g, NULL);
+			      DECL_ATTRIBUTES (f)
+				= tree_cons (get_identifier ("tzd reach"),
+					     build_string (strlen (v) + 1, v),
+					     DECL_ATTRIBUTES (f));
+			      free (v);
+			    }
+			}
+		      man->used = true;
+		    }
 		  if (attr_decl_list && TREE_CODE (ft) == POINTER_TYPE
 		      && TREE_CODE (TREE_TYPE (ft)) == FUNCTION_TYPE)
 		    {
@@ -5888,6 +7547,7 @@ parse_struct (bool is_union)
       *pa = TREE_CHAIN (*pa);
     else
       pa = &TREE_CHAIN (*pa);
+  drop_new_memory (&attr_decl_list);
   if (attr_decl_list)
     error_at (attr_decl_loc, "attribute %qE does not apply to a struct or "
 	      "its members (task #26)", TREE_PURPOSE (attr_decl_list));
@@ -5928,6 +7588,13 @@ parse_struct (bool is_union)
 	    }
   }
   layout_type (type);
+  {
+    const char *tn = type_name_str (type);
+    if (!tn && peek ().kind == TZD_IDENT)
+      tn = peek ().text;
+    if (tn)
+      apply_reach_paths (tn, type, loc);
+  }
   check_packed_slots (type, loc);
   for (tree f = fields; f; f = DECL_CHAIN (f))
     if (DECL_BIT_FIELD_TYPE (f)
@@ -6886,6 +8553,15 @@ parse_primary (void)
 	      wd = libd_decl ("tzd_wipe_range", TREE_TYPE (tzd_sh_wipe_decl));
 	    tree w = build_call_expr_loc (loc, wd, 2,
 					  fold_convert (ptr_type_node, pa), nn);
+	    /* Kernel mode (task #142): the wipe of a group's memory is a
+	       write by the runtime's function (its name: tzd_wipe); in a
+	       function that a group names, the runtime is told who calls
+	       it, as before any call.  */
+	    if (flag_tzd_kernel && cur_fn && cur_fn->who_var
+		&& grp_active_p ())
+	      w = build2 (COMPOUND_EXPR, void_type_node,
+			  grant_set_stmt (build_fold_addr_expr_loc (loc, wd),
+					  loc), w);
 	    if (chk)
 	      w = build2 (COMPOUND_EXPR, void_type_node, chk, w);
 	    return mk (w, void_type_node);
@@ -6934,7 +8610,7 @@ parse_primary (void)
 	      r = build2 (COMPOUND_EXPR, void_type_node, c, r);
 	    if (grp_active_p ())
 	      r = build2 (COMPOUND_EXPR, void_type_node,
-			  grp_guard_addr (da, loc), r);
+			  grp_guard_addr (da, loc, nn), r);
 	    if (tree c = build_check (da, db, ds, nn, loc))
 	      r = build2 (COMPOUND_EXPR, void_type_node, c, r);
 	    return mk (r, void_type_node);
@@ -7048,6 +8724,43 @@ parse_primary (void)
 	    ex r = mk (build_int_cst (integer_type_node, has), integer_type_node);
 	    r.ice = true;
 	    return r;
+	  }
+	if (strcmp (t.text, "__builtin_prefetch") == 0)
+	  {
+	    /* __builtin_prefetch (addr, ...): a hint; nothing is read or
+	       written through ADDR and the address goes nowhere else.  The
+	       operands are parsed (types are checked) but not evaluated,
+	       so forming the address makes no bounds check: a loop that
+	       prefetches the next element names the one past the end on
+	       its last turn (OpenSSL's hashtable), which C allows as long
+	       as it is not accessed.  An operand with a side effect would
+	       have to be evaluated: refused.  */
+	    location_t ploc = t.loc;
+	    next ();
+	    expect ("(");
+	    unevaluated++;
+	    bool fx = false;
+	    do
+	      {
+		ex a = parse_assign ();
+		if (!bad (a))
+		  for (tree *tp : { &a.t, &a.pa, &a.pb, &a.ps })
+		    if (*tp
+			&& walk_tree_without_duplicates (tp, prefetch_effect_r,
+							 NULL))
+		      fx = true;
+	      }
+	    while (accept (","));
+	    unevaluated--;
+	    expect (")");
+	    if (fx)
+	      {
+		error_at (ploc, "operand of %<__builtin_prefetch%> has a side "
+			  "effect");
+		return err ();
+	      }
+	    return mk (build1 (NOP_EXPR, void_type_node, integer_zero_node),
+		       void_type_node);
 	  }
 	if (strcmp (t.text, "__builtin_choose_expr") == 0)
 	  {
@@ -7170,13 +8883,14 @@ parse_primary (void)
 	  {
 	    if (is_p ("("))
 	      {
-		/* C89 implicit declaration: int name ().  */
-		warning_at (loc, 0, "implicit declaration of function %qE", id);
-		tree ft = build_function_type (integer_type_node, NULL_TREE);
-		d = build_decl (loc, FUNCTION_DECL, id, ft);
-		DECL_EXTERNAL (d) = 1;
-		TREE_PUBLIC (d) = 1;
-		pushdecl (d);
+		/* C89 implicit declaration (int name ()) is an error: the
+		   real definition may return or take managed pointers,
+		   and a call made with the guessed int ABI passes no
+		   return record and wrong argument records (memory
+		   corruption with no check to catch it).  */
+		error_at (loc, "implicit declaration of function %qE "
+			  "(declare it; TzD calls only declared functions)", id);
+		return err ();
 	      }
 	    else
 	      {
@@ -7301,6 +9015,123 @@ queue_link_first_p (tree st, tree f)
   return TZD_MSLOT_P (TREE_TYPE (f)) && TZD_MSLOT_P (TREE_TYPE (f2));
 }
 
+/* The declared reach of member F of ST as its value text ("end",
+   "through:G", "bytes:N", "alloc"), or NULL.  */
+static const char *
+member_reach_spec (tree st, tree f)
+{
+  tree a = lookup_attribute ("tzd reach", DECL_ATTRIBUTES (f));
+  if (a)
+    return TREE_STRING_POINTER (TREE_VALUE (a));
+  if (type_name_str (st) && DECL_NAME (f))
+    return tzd_member_reach (type_name_str (st),
+			     IDENTIFIER_POINTER (DECL_NAME (f)));
+  return NULL;
+}
+
+/* Does the reach FULL ("LIMIT;G") apply in the function being compiled:
+   is the function named by group G?  With the reach kept at run time, a
+   writer or a onetime function (the run time knows whether a onetime
+   function holds the group then); with the reach given at compile time
+   (kernel mode, -ftzd-mpx), a writer.  Outside a function, no.  */
+static bool
+member_reach_writer_p (const char *full)
+{
+  if (!current_function_decl || !DECL_NAME (current_function_decl))
+    return false;
+  int k = fn_group_kind (current_function_decl, reach_spec_group (full));
+  return reach_at_run_time_p () ? k != 0 : (k & TZD_K_WRITER) != 0;
+}
+
+/* The number of bytes SPEC gives member F of ST, from F's start: a
+   constant, at least F's own size and inside one ST.  NULL_TREE (after
+   an error) when SPEC does not fit ST.  */
+static tree
+member_reach_size (tree st, tree f, const char *full, location_t loc)
+{
+  /* FULL is "LIMIT;WRITERS": the limit alone here.  */
+  char spec[128];
+  size_t ln = strcspn (full, ";");
+  if (ln >= sizeof spec)
+    ln = sizeof spec - 1;
+  memcpy (spec, full, ln);
+  spec[ln] = 0;
+  tree pos = byte_position (f);
+  tree stsz = TYPE_SIZE_UNIT (st);
+  if (!stsz || TREE_CODE (stsz) != INTEGER_CST
+      || TREE_CODE (pos) != INTEGER_CST)
+    {
+      error_at (loc, "the reach of member %qD needs a struct of constant "
+		"size", f);
+      return NULL_TREE;
+    }
+  tree room = size_binop (MINUS_EXPR, stsz, pos);
+  tree r = NULL_TREE;
+  if (strcmp (spec, "end") == 0 || strcmp (spec, "alloc") == 0)
+    r = room;
+  else if (strncmp (spec, "through:", 8) == 0)
+    {
+      tree g = TYPE_FIELDS (st);
+      for (; g; g = DECL_CHAIN (g))
+	if (TREE_CODE (g) == FIELD_DECL && DECL_NAME (g)
+	    && strcmp (IDENTIFIER_POINTER (DECL_NAME (g)), spec + 8) == 0)
+	  break;
+      if (!g || !DECL_SIZE_UNIT (g)
+	  || TREE_CODE (DECL_SIZE_UNIT (g)) != INTEGER_CST
+	  || tree_int_cst_lt (byte_position (g), pos))
+	{
+	  error_at (loc, "the reach of member %qD: %qs is not a member of "
+		    "known size at or after it in the same struct", f,
+		    spec + 8);
+	  return NULL_TREE;
+	}
+      r = size_binop (MINUS_EXPR,
+		      size_binop (PLUS_EXPR, byte_position (g),
+				  DECL_SIZE_UNIT (g)), pos);
+    }
+  else if (strncmp (spec, "bytes:", 6) == 0 && ISDIGIT (spec[6]))
+    r = size_int (strtoul (spec + 6, NULL, 10));
+  else
+    {
+      error_at (loc, "the reach of member %qD: write %<end%>, "
+		"%<through:MEMBER%>, %<bytes:N%> or %<alloc%>", f);
+      return NULL_TREE;
+    }
+  if (tree_int_cst_lt (room, r)
+      || (DECL_SIZE_UNIT (f) && TREE_CODE (DECL_SIZE_UNIT (f)) == INTEGER_CST
+	  && tree_int_cst_lt (r, DECL_SIZE_UNIT (f))))
+    {
+      error_at (loc, "the reach of member %qD (%qs) is smaller than the "
+		"member or runs past the end of its struct", f, spec);
+      return NULL_TREE;
+    }
+  return r;
+}
+
+/* Member lvalue R of E (a struct of type ST) keeps its parent's bounds.
+   When E is itself a member narrowed to its own bytes (o.a in o.a.v),
+   the parent's bounds are those bytes, not the bounds of the object E
+   sits in: `&o.a.v` must not reach o's other members.  E is named twice
+   then, so with side effects in E the member is narrowed to itself
+   instead (the safe side).  Kernel mode is unchanged (要確認).  */
+static void
+keep_parent_bounds (ex &r, const ex &e, tree st)
+{
+  if (e.sub && !flag_tzd_kernel)
+    {
+      if (TREE_SIDE_EFFECTS (e.t))
+	{
+	  r.sub = true;
+	  return;
+	}
+      r.ob = build_fold_addr_expr (e.t);
+      r.os = e.subsize ? e.subsize : TYPE_SIZE_UNIT (st);
+      return;
+    }
+  r.ob = e.ob;
+  r.os = e.os;
+}
+
 static ex
 member (ex e, tree id, location_t loc)
 {
@@ -7333,8 +9164,7 @@ member (ex e, tree id, location_t loc)
 	if (TREE_SIDE_EFFECTS (e.t))
 	  TREE_SIDE_EFFECTS (ref) = 1;
 	ex r = mk (ref, ft, e.lv);
-	r.ob = e.ob;
-	r.os = e.os;
+	keep_parent_bounds (r, e, st);
 	r.nullbase = e.nullbase;
 	return member (r, id, loc);
       }
@@ -7349,23 +9179,42 @@ member (ex e, tree id, location_t loc)
 	  TREE_SIDE_EFFECTS (ref) = 1;
 	ex r = mk (ref, ft, e.lv);
 	r.nullbase = e.nullbase;
-	if (RECORD_OR_UNION_TYPE_P (ft) && integer_zerop (byte_position (f)))
+	/* A declared reach applies in its writer functions only; anywhere
+	   else the member is an ordinary member.  */
+	const char *rspec = member_reach_spec (st, f);
+	bool not_writer = rspec && !member_reach_writer_p (rspec);
+	if (not_writer)
+	  rspec = NULL;
+	tree rsize = rspec ? member_reach_size (st, f, rspec, loc) : NULL_TREE;
+	if (rsize)
 	  {
+	    /* A declared reach: a fixed extent from the member's start,
+	       inside this one ST.  */
+	    r.sub = true;
+	    r.subsize = rsize;
+	    r.reach = true;
+	    r.ralloc = strncmp (rspec, "alloc;", 6) == 0;
+	    r.rspec = rspec;
+	    if (!e.sub)
+	      r.rpb = e.ob, r.rps = e.os;
+	    else if (e.reach && e.ralloc && e.rpb)
+	      /* Inside a member that itself reaches its allocation
+		 (`reach=alloc` on the enclosing struct member, in this
+		 writer): the same allocation bounds.  */
+	      r.rpb = e.rpb, r.rps = e.rps;
+	    return r;
+	  }
+	if (flag_tzd_kernel
+	    && RECORD_OR_UNION_TYPE_P (ft) && integer_zerop (byte_position (f)))
+	  {
+	    /* Kernel mode only.  In user mode an annotation names the base
+	       member (`// @tzd member=`, `// @tzd reach=`;
+	       task #116).  */
 	    /* A struct as the first member is C-style inheritance: code
 	       casts &outer->base back to the outer type (Apache's
 	       psprintf_data / ap_vformatter_buff).  Keep the parent's bounds
 	       (provisional, task #21).  */
-	    r.ob = e.ob;
-	    r.os = e.os;
-	  }
-	else if (type_name_str (st)
-		 && tzd_whole_member_p (type_name_str (st),
-					IDENTIFIER_POINTER (id)))
-	  {
-	    /* #pragma tzd whole_member (task #70): the member's address
-	       keeps the parent's bounds (bison's union yyalloc).  */
-	    r.ob = e.ob;
-	    r.os = e.os;
+	    keep_parent_bounds (r, e, st);
 	  }
 	else if (queue_link_first_p (st, f))
 	  {
@@ -7378,6 +9227,7 @@ member (ex e, tree id, location_t loc)
 	       0, so the pair starts at &X.first itself.  */
 	    r.sub = true;
 	    r.subsize = TYPE_SIZE_UNIT (st);
+	    r.imp = "queue-link-pair", r.imp_st = st, r.imp_id = id;
 	  }
 	else if (flag_tzd_kernel && RECORD_OR_UNION_TYPE_P (ft))
 	  {
@@ -7387,58 +9237,52 @@ member (ex e, tree id, location_t loc)
 	       (list_for_each_entry).  It keeps the parent's bounds; its
 	       array and scalar members are narrowed when named
 	       (p->inner.buf[i]).  要確認 (task #42, #21).  */
-	    r.ob = e.ob;
-	    r.os = e.os;
+	    keep_parent_bounds (r, e, st);
 	  }
-	else if (integer_zerop (byte_position (f))
+	else if (flag_tzd_kernel
+		 && integer_zerop (byte_position (f))
 		 && TYPE_SIZE_UNIT (ft) && TYPE_SIZE_UNIT (st)
 		 && tree_int_cst_equal (TYPE_SIZE_UNIT (ft),
 					TYPE_SIZE_UNIT (st)))
 	  {
+	    /* Kernel mode only.  In user mode the member is narrowed like
+	       any other unless a declared reach names it (task
+	       #116): the parent's bounds may be an array of wrappers or a
+	       larger object, and the declaration does not say the member
+	       reaches them.  */
 	    /* The member is the whole struct (a wrapper such as the
 	       kernel's pgd_t { pgdval_t pgd; }): &pgt->pgd steps through
 	       the array of wrappers (pgd[i]), and there is nothing else in
 	       the struct to protect.  Keep the parent's bounds.  */
-	    r.ob = e.ob;
-	    r.os = e.os;
+	    keep_parent_bounds (r, e, st);
 	  }
 	else if (TREE_CODE (st) == RECORD_TYPE && last_field_p (f)
-		 && (ends_in_fam_p (ft) || RECORD_OR_UNION_TYPE_P (ft)))
+		 && ends_in_fam_p (ft))
 	  {
 	    /* A struct that ends in a flexible array, as the last member
 	       (pci_cap_saved_state's cap.data[]): its array reaches the end
 	       of the enclosing allocation, so keep the parent's bounds.
-	       Likewise any struct or union as the last member: a header
-	       followed by data in the same allocation (busybox's
-	       nlmsg_list.h, filled with memcpy (&h->h, n, n->nlmsg_len)).
-	       No member follows it to protect.  */
-	    r.ob = e.ob;
-	    r.os = e.os;
+	       Any other struct or union as the last member (a header
+	       followed by data in the same allocation, busybox's
+	       nlmsg_list.h) is narrowed in user mode unless
+	       a declared reach names it (task #116).  */
+	    keep_parent_bounds (r, e, st);
 	  }
 	else
 	  r.sub = true;
-	/* Flexible-array idiom: last field, array of unknown size, 0 or 1.  */
-	if (TREE_CODE (st) == RECORD_TYPE && TREE_CODE (ft) == ARRAY_TYPE)
+	/* Flexible-array idiom: last field, array of unknown size or [0];
+	   [1] only when an annotation names it.  */
+	if (not_writer && !r.imp)
+	  /* Reported by TZD_NOTE_IMPLICIT: the address of a member with a
+	     declared reach, formed in a function that is not a writer.  */
+	  r.imp = "reach-not-writer", r.imp_st = st, r.imp_id = id;
+	if (tail_array_member_p (st, f))
 	  {
-	    tree rest = DECL_CHAIN (f);
-	    while (rest && TREE_CODE (rest) != FIELD_DECL)
-	      rest = DECL_CHAIN (rest);
-	    tree dom = TYPE_DOMAIN (ft);
-	    if (rest == NULL_TREE
-		&& (dom == NULL_TREE || TYPE_MAX_VALUE (dom) == NULL_TREE
-		    /* [0]: the bound is sizetype -1, which is unsigned.  */
-		    || (TYPE_SIZE_UNIT (ft)
-			&& integer_zerop (TYPE_SIZE_UNIT (ft)))
-		    || (TREE_CODE (TYPE_MAX_VALUE (dom)) == INTEGER_CST
-			&& tree_int_cst_sgn (TYPE_MAX_VALUE (dom)) <= 0)))
-	      {
-		r.tail = true;
-		/* It reaches the end of the allocation: not narrowed to
-		   the member (mem_section_usage's pageblock_flags[0]).  */
-		r.sub = false;
-		r.ob = e.ob;
-		r.os = e.os;
-	      }
+	    r.tail = true;
+	    /* It reaches the end of the allocation: not narrowed to the
+	       member (mem_section_usage's pageblock_flags[0]).  */
+	    r.sub = false;
+	    keep_parent_bounds (r, e, st);
 	  }
 	return r;
       }
@@ -7594,6 +9438,19 @@ libd_redirect (tree fndecl)
   return d;
 }
 
+/* D is the checked version a call in the program was sent to (memcpy,
+   __builtin_memcpy -> tzd_memcpy): a call of the program, not one the
+   compiler makes on its own.  */
+bool
+tzd_libd_redirect_p (tree d)
+{
+  for (unsigned i = 1; libd_redirect_cache
+		       && i < libd_redirect_cache->length (); i += 2)
+    if ((*libd_redirect_cache)[i] == d)
+      return true;
+  return false;
+}
+
 /* Host functions that write or read through (buffer, length) arguments.
    Before such a call the buffer's managed bounds must cover the length
    (times the element size argument, if any), so read()/fgets()/... cannot
@@ -7685,6 +9542,138 @@ transparent_union_arg (ex a, tree ut, location_t loc)
   TREE_SIDE_EFFECTS (te) = 1;
   SET_EXPR_LOCATION (te, loc);
   return mk (te, ut);
+}
+
+/* Bounds-checked raw address of the 8-byte slot a managed pointer E points
+   to (task #83, atomics on pointer slots).  */
+static tree
+atomic_slot_addr (ex e, location_t loc)
+{
+  parts (e);
+  tree a = save_expr (e.pa);
+  tree chk = build_check (a, e.pb, e.ps, size_int (8), loc);
+  tree raw = fold_convert (ptr_type_node, a);
+  return chk ? build2 (COMPOUND_EXPR, ptr_type_node, chk, raw) : raw;
+}
+
+/* __atomic_* on a pointer slot (task #83): load, store, exchange and
+   compare-exchange (the _n forms and the generic ones) map to libc2d's
+   locked slot operations; anything else on an object holding managed
+   pointers is refused.  */
+static ex
+atomic_slot_call (const char *bn, ex p, vec<ex> &args, vec<location_t> &alocs,
+		  unsigned n, location_t loc)
+{
+  tree tgt = TZD_MPTR_TARGET (p.type);
+  if (!TZD_MPTR_P (tgt))
+    {
+      error_at (loc, "%qs on an object that holds pointers is not supported "
+		"(task #83)", bn);
+      return err ();
+    }
+  init_shadow_decls ();
+  tree vr = tzd_mrec_type (void_type_node);
+  tree rec = TYPE_MAIN_VARIANT (mrec (tgt));
+  auto slot_of = [&] (unsigned i, ex *out) -> tree
+    {
+      ex e = rvalue (args[i], alocs[i]);
+      /* A void * here converts to the type of the first argument, as
+	 the builtin's prototype does in C (apr_atomic_casptr passes
+	 `(void *) &cmp`): the slot's type comes from the object the
+	 operation is on.  */
+      if (!bad (e) && TZD_MPTR_P (e.type)
+	  && VOID_TYPE_P (TZD_MPTR_TARGET (e.type)))
+	e = convert_to (e, p.type, alocs[i]);
+      if (bad (e) || !TZD_MPTR_P (e.type)
+	  || !TZD_MPTR_P (TZD_MPTR_TARGET (e.type)))
+	{
+	  if (!bad (e))
+	    error_at (alocs[i], "argument %u of %qs must point to a pointer",
+		      i + 1, bn);
+	  return error_mark_node;
+	}
+      if (out)
+	*out = e;
+      return atomic_slot_addr (e, alocs[i]);
+    };
+  auto value_of = [&] (unsigned i) -> tree
+    {
+      ex v = convert_to (rvalue (args[i], alocs[i]), tgt, alocs[i]);
+      if (bad (v))
+	return error_mark_node;
+      return build1 (VIEW_CONVERT_EXPR, vr, value (v));
+    };
+  tree slot = atomic_slot_addr (p, loc);
+  if (strcmp (bn, "__atomic_load_n") == 0 && n == 2)
+    {
+      tree c = build_call_expr_loc (loc, tzd_sh_load_atomic_decl, 1, slot);
+      return mk (build1 (VIEW_CONVERT_EXPR, rec, c), tgt);
+    }
+  if (strcmp (bn, "__atomic_store_n") == 0 && n == 3)
+    {
+      tree v = value_of (1);
+      if (error_p (v))
+	return err ();
+      return mk (build_call_expr_loc (loc, tzd_sh_store_decl, 2, slot, v),
+		 void_type_node);
+    }
+  if (strcmp (bn, "__atomic_exchange_n") == 0 && n == 3)
+    {
+      tree v = value_of (1);
+      if (error_p (v))
+	return err ();
+      tree c = build_call_expr_loc (loc, tzd_sh_xchg_decl, 2, slot, v);
+      return mk (build1 (VIEW_CONVERT_EXPR, rec, c), tgt);
+    }
+  if (strcmp (bn, "__atomic_compare_exchange_n") == 0 && n == 6)
+    {
+      tree es = slot_of (1, NULL);
+      tree d = value_of (2);
+      if (error_p (es) || error_p (d))
+	return err ();
+      tree c = build_call_expr_loc (loc, tzd_sh_cas_decl, 3, slot, es, d);
+      return mk (fold_convert (boolean_type_node, c), boolean_type_node);
+    }
+  if (strcmp (bn, "__atomic_load") == 0 && n == 3)
+    {
+      tree rs = slot_of (1, NULL);
+      if (error_p (rs))
+	return err ();
+      tree c = build_call_expr_loc (loc, tzd_sh_load_atomic_decl, 1, slot);
+      return mk (build_call_expr_loc (loc, tzd_sh_store_decl, 2, rs, c),
+		 void_type_node);
+    }
+  if (strcmp (bn, "__atomic_store") == 0 && n == 3)
+    {
+      tree vs = slot_of (1, NULL);
+      if (error_p (vs))
+	return err ();
+      tree c = build_call_expr_loc (loc, tzd_sh_load_atomic_decl, 1, vs);
+      return mk (build_call_expr_loc (loc, tzd_sh_store_decl, 2, slot, c),
+		 void_type_node);
+    }
+  if (strcmp (bn, "__atomic_exchange") == 0 && n == 4)
+    {
+      tree vs = slot_of (1, NULL), rs = slot_of (2, NULL);
+      if (error_p (vs) || error_p (rs))
+	return err ();
+      tree c = build_call_expr_loc (loc, tzd_sh_load_atomic_decl, 1, vs);
+      tree x = build_call_expr_loc (loc, tzd_sh_xchg_decl, 2, slot, c);
+      return mk (build_call_expr_loc (loc, tzd_sh_store_decl, 2, rs, x),
+		 void_type_node);
+    }
+  if (strcmp (bn, "__atomic_compare_exchange") == 0 && n == 6)
+    {
+      tree es = slot_of (1, NULL), ds = slot_of (2, NULL);
+      if (error_p (es) || error_p (ds))
+	return err ();
+      tree d = build_call_expr_loc (loc, tzd_sh_load_atomic_decl, 1, ds);
+      tree c = build_call_expr_loc (loc, tzd_sh_cas_decl, 3, slot, es, d);
+      return mk (fold_convert (boolean_type_node, c), boolean_type_node);
+    }
+  error_at (loc, "%qs on a pointer slot is not supported (task #83: load, "
+	    "store, exchange and compare-exchange are)", bn);
+  return err ();
 }
 
 static ex
@@ -7797,6 +9786,24 @@ call (ex fn, location_t loc)
   if (builtin && DECL_NAME (fndecl))
     {
       const char *bn = IDENTIFIER_POINTER (DECL_NAME (fndecl));
+      if ((startswith (bn, "__atomic_") || startswith (bn, "__sync_"))
+	  && n >= 1 && !flag_tzd_kernel)
+	{
+	  /* On an object that holds managed pointers (task #83) the bytes
+	     in memory are 8-byte addresses and the bounds are in the shadow
+	     table: a raw atomic there would read or write a value record
+	     that is not in memory (forged bounds).  The supported forms go
+	     through libc2d, which does them under the slot's lock.  */
+	  ex p0 = rvalue (args[0], alocs[0]);
+	  if (bad (p0))
+	    return err ();
+	  if (TZD_MPTR_P (p0.type))
+	    {
+	      tree tgt = TZD_MPTR_TARGET (p0.type);
+	      if (TZD_MPTR_P (tgt) || has_slots_p (tgt))
+		return atomic_slot_call (bn, p0, args, alocs, n, loc);
+	    }
+	}
       if (startswith (bn, "__atomic_") || startswith (bn, "__sync_"))
 	{
 	  vec<tree, va_gc> *pv = NULL;
@@ -7947,6 +9954,14 @@ call (ex fn, location_t loc)
   bool grp_deleg = grp_active_p () && fndecl
 		   && (builtin || redirected || DECL_IN_SYSTEM_HEADER (fndecl)
 		       || libd_entry_p (fndecl));
+  /* Kernel mode (task #140): kc2d's memcpy & co. test what they write
+     as themselves (a group names them, onetime).  A function written in
+     assembly cannot: the pointers it may write through are tested here,
+     with the caller's name.  */
+  if (flag_tzd_kernel)
+    grp_deleg = grp_active_p () && fndecl && DECL_NAME (fndecl)
+		&& native_name_p (DECL_NAME (fndecl))
+		&& !libd_entry_p (fndecl);
   bool grp_scanf = grp_deleg && DECL_NAME (fndecl)
 		   && strstr (IDENTIFIER_POINTER (DECL_NAME (fndecl)), "scanf");
   tree grp_pre = NULL_TREE;
@@ -8057,7 +10072,10 @@ call (ex fn, location_t loc)
       if (bad (a))
 	ok = false;
       argv[i] = value (a);
-      if (grp_deleg && ok && (pty_i || grp_scanf))
+      if (grp_deleg && ok && (pty_i || grp_scanf)
+	  && !(flag_tzd_kernel
+	       && native_reads_param_p (IDENTIFIER_POINTER (DECL_NAME (fndecl)),
+					i)))
 	{
 	  tree at = pty_i ? pty_i : a.type;
 	  bool wr = false;
@@ -8165,8 +10183,46 @@ call (ex fn, location_t loc)
 		       || fndecl_built_in_p (fndecl, BUILT_IN_ALLOCA_WITH_ALIGN));
   if (is_alloca)
     argv[0] = save_expr (argv[0]);
+  /* In a function that a group names: the callee is told who calls it
+     (grant_set_stmt), right before the call.  The arguments come first:
+     a call among them would take the place of this one.  */
+  tree grant = NULL_TREE;
+  /* Not for a callee this unit has compiled and no group names: it takes
+     no permission.  Its address stays untaken, too: a function that is
+     always compiled into its callers and has inline assembly with
+     constant operands (the kernel's _static_cpu_has) cannot be compiled
+     on its own.  A function defined elsewhere may have a name this unit
+     does not see: it is told.  */
+  bool takes = !(fndecl && TREE_CODE (fndecl) == FUNCTION_DECL
+		 && DECL_INITIAL (fndecl)
+		 && DECL_INITIAL (fndecl) != error_mark_node
+		 && !fn_aware_p (fndecl));
+  if (cur_fn && cur_fn->who_var && grp_active_p () && !builtin && !is_alloca
+      && takes)
+    {
+      tree ev = NULL_TREE;
+      auto first = [&] (tree *x)
+	{
+	  if (!TREE_SIDE_EFFECTS (*x))
+	    return;
+	  *x = save_expr (*x);
+	  tree v = fold_convert (void_type_node, *x);
+	  ev = ev ? build2 (COMPOUND_EXPR, void_type_node, ev, v) : v;
+	};
+      for (unsigned i = 0; i < n; i++)
+	first (&argv[i]);
+      first (&fnaddr);
+      grant = grant_set_stmt (fnaddr, loc);
+      if (ev)
+	grant = build2 (COMPOUND_EXPR, void_type_node, ev, grant);
+    }
   tree c = build_call_array_loc (loc, sv_res ? void_type_node : rt, fnaddr,
 				 n, argv);
+  if (grant)
+    {
+      c = build2 (COMPOUND_EXPR, TREE_TYPE (c), grant, c);
+      TREE_SIDE_EFFECTS (c) = 1;
+    }
   if (is_alloca)
     {
       tree p = save_expr (c);
@@ -8878,6 +10934,34 @@ static tree
 aggregate_copy (tree l, tree r, location_t loc)
 {
   tree type = TREE_TYPE (l);
+  /* c ? a : b (SQLite's Lemon parser: `A = (n==0 ? X : Y)`): copy from
+     whichever arm is chosen, each arm with its own bounds copy.  */
+  tree s = r;
+  while (TREE_CODE (s) == NOP_EXPR || TREE_CODE (s) == VIEW_CONVERT_EXPR)
+    s = TREE_OPERAND (s, 0);
+  if (TREE_CODE (s) == COND_EXPR && TREE_OPERAND (s, 1)
+      && TREE_OPERAND (s, 2))
+    {
+      /* The destination's address is computed once, before the branch:
+	 a SAVE_EXPR first met inside one arm (r[i] = c ? x : y) would be
+	 unset in the other.  */
+      mark_addressable_tree (l);
+      tree pa = save_expr (build_fold_addr_expr_loc (loc, l));
+      tree lm = build_simple_mem_ref_loc (loc, pa);
+      tree a = aggregate_copy (lm, TREE_OPERAND (s, 1), loc);
+      tree b = aggregate_copy (lm, TREE_OPERAND (s, 2), loc);
+      if (a == error_mark_node || b == error_mark_node)
+	return error_mark_node;
+      tree c = build3_loc (loc, COND_EXPR, void_type_node,
+			   TREE_OPERAND (s, 0),
+			   fold_convert (void_type_node, a),
+			   fold_convert (void_type_node, b));
+      TREE_SIDE_EFFECTS (c) = 1;
+      tree first = build2 (COMPOUND_EXPR, void_type_node,
+			   build1 (NOP_EXPR, void_type_node, pa), c);
+      TREE_SIDE_EFFECTS (first) = 1;
+      return build2 (COMPOUND_EXPR, type, first, lm);
+    }
   if (!memory_ref_p (r))
     {
       /* A struct value with pointers that is not in memory (call result,
@@ -9906,12 +11990,33 @@ lower_slot_init (tree init, tree type, tree ref, bool is_static, tree *stmts,
 	 pointer is registered with no allocation (base 0) like at run time.  */
       if (!integer_zerop (b) || !integer_zerop (a))
 	{
+	  /* A thread-local object's initializer is copied for each thread
+	     from the TLS image; the startup registration covers one address,
+	     not the copies (task #83).  */
+	  tree bo = get_base_address (ref);
+	  if (bo && VAR_P (bo) && DECL_THREAD_LOCAL_P (bo))
+	    {
+	      error_at (loc, "a thread-local object cannot be initialized "
+			"with a non-null pointer (assign it at run time)");
+	      return error_mark_node;
+	    }
 	  mark_addressable_tree (ref);
 	  vec_safe_push (shinit_list, build_fold_addr_expr_loc (loc, ref));
 	  vec_safe_push (shinit_list, b);
 	  vec_safe_push (shinit_list, sz);
 	}
       return fold_convert (type, a);
+    }
+  if (!is_static && TREE_CODE (init) != CONSTRUCTOR
+      && AGGREGATE_TYPE_P (type) && has_slots_p (type))
+    {
+      /* An element given as a whole struct value ({ d } for an array of
+	 structs, { .s = d }): copied as bytes inside the constructor, its
+	 pointer slots would have no bounds entries.  Copy it with the
+	 entries after the constructor (as a pointer slot element is);
+	 the constructor leaves it zero.  */
+      append_to_statement_list_force (aggregate_copy (ref, init, loc), stmts);
+      return build_constructor (type, NULL);
     }
   if (TREE_CODE (init) != CONSTRUCTOR
       || !(has_slots_p (type) || (is_static && has_fnholds_p (type))))
@@ -10282,6 +12387,7 @@ parse_function_body (tree fndecl, fparams *fp, location_t loc)
   memset (&ctx, 0, sizeof ctx);
   ctx.decl = fndecl;
   ctx.delegate = delegate;
+  ctx.aware = fn_aware_p (fndecl);
   fn_ctx *saved_fn = cur_fn;
   cur_fn = &ctx;
   current_function_decl = fndecl;
@@ -10442,10 +12548,22 @@ parse_function_body (tree fndecl, fparams *fp, location_t loc)
       }
   DECL_ARGUMENTS (fndecl) = parms;
 
+  /* A function that a group names: its record and who called it, before
+     anything else (task #120, #121).  */
+  tree who_init = ctx.aware ? who_begin (fndecl, loc) : NULL_TREE;
   tree body = NULL_TREE;
   parse_compound (&body, true, false, &spill);
   spill.release ();
   tzd_pop_scope ();
+  if (who_init && body)
+    {
+      append_to_statement_list (body, &who_init);
+      body = build3 (BIND_EXPR, void_type_node, ctx.who_var, who_init,
+		     NULL_TREE);
+      TREE_SIDE_EFFECTS (body) = 1;
+    }
+  if (ctx.aware && !DECL_EXTERNAL (fndecl))
+    vec_safe_push (nm_fns, fndecl);
 
   DECL_SAVED_TREE (fndecl) = body;
   location_t end = toks[tpos > 0 ? tpos - 1 : 0].loc;
@@ -10489,6 +12607,9 @@ deep_raw_type (tree t)
 static bool
 host_object_name_p (tree id)
 {
+  /* On libd there is no host libc (task #83).  */
+  if (tzd_pragma_libd)
+    return false;
   static const char *const names[] = {
     "environ", "__environ", "optarg", "stdin", "stdout", "stderr",
     "__progname"
@@ -10571,6 +12692,17 @@ make_var (tree id, tree type, location_t loc, dspec &ds, bool file_scope)
       || ((ds.quals & TYPE_QUAL_VOLATILE) && !POINTER_TYPE_P (ot)
 	  && !TZD_MPTR_P (ot)))
     TREE_THIS_VOLATILE (d) = TREE_SIDE_EFFECTS (d) = 1;
+  /* Thread-local storage (task #83): an object per thread, at a
+     thread-pointer offset.  Its bounds are the object's, as for any
+     static object.  */
+  if (ds.thr)
+    {
+      if (!TREE_STATIC (d) && !DECL_EXTERNAL (d) && !file_scope)
+	error_at (loc, "%qE: a thread-local object must be static or extern",
+		  id);
+      else
+	set_decl_tls_model (d, decl_default_tls_model (d));
+    }
   return d;
 }
 
@@ -10668,6 +12800,7 @@ parse_declaration (bool file_scope)
   attr_decl_list = NULL_TREE;
   if (accept (";"))
     {
+      drop_new_memory (&spec_pass);
       if (spec_pass)
 	error_at (attr_decl_loc, "attribute %qE does not apply here "
 		  "(task #26)", TREE_PURPOSE (spec_pass));
@@ -10736,6 +12869,16 @@ parse_declaration (bool file_scope)
 		    "automatic variables");
 	  cleanup_fn = NULL_TREE;
 	}
+      /* `unused` on a typedef only silences a warning
+	 (userspace-rcu's cmm_annotate_t).  */
+      if (ds.st == ST_TYPEDEF)
+	for (tree *pa = &pass; *pa;)
+	  if (is_attribute_p ("unused", TREE_PURPOSE (*pa)))
+	    *pa = TREE_CHAIN (*pa);
+	  else
+	    pa = &TREE_CHAIN (*pa);
+      if (ds.st == ST_TYPEDEF)
+	drop_new_memory (&pass);
       if (pass && ds.st == ST_TYPEDEF)
 	{
 	  error_at (attr_decl_loc, "attribute %qE does not apply to a typedef "
@@ -10762,12 +12905,24 @@ parse_declaration (bool file_scope)
 		 (type, tree_cons (get_identifier ("may_alias"), NULL_TREE,
 				   TYPE_ATTRIBUTES (type)));
 
-      if (an && !an->used && (!first || ds.st == ST_TYPEDEF
-			      || TREE_CODE (type) == FUNCTION_TYPE))
+      if (an && !an->used && first && ds.st != ST_TYPEDEF
+	  && TREE_CODE (type) == FUNCTION_TYPE)
+	{
+	  /* `// @tzd group=N1,N2` on a function: its group names
+	     (task #120).  */
+	  an->used = true;
+	  if (an->n != 1 || strcmp (an->key[0], "group") != 0 || !an->val[0])
+	    error_at (an->loc, "a %<@tzd%> annotation on a function is "
+		      "%<group=N1,N2%>: the group names of the function "
+		      "(task #120)");
+	  else
+	    tzd_fn_tag_add (IDENTIFIER_POINTER (d.id), an->val[0], an->loc);
+	}
+      if (an && !an->used && (!first || ds.st == ST_TYPEDEF))
 	{
 	  an->used = true;
 	  error_at (an->loc, first ? "a %<@tzd%> annotation applies to a "
-		    "variable definition here (task #79)"
+		    "variable definition or a function here (task #79)"
 		    : "an annotated declaration declares one variable "
 		    "(task #79)");
 	}
@@ -10830,6 +12985,29 @@ parse_declaration (bool file_scope)
 	    {
 	      an->used = true;
 	      grp_apply_annot (an, var, d.loc, file_scope);
+	    }
+	  /* `// @tzd variable=NAME group=G`: the definition at file
+	     scope of the variable the annotation names.  */
+	  if (file_scope && VAR_P (var) && d.id && TREE_STATIC (var)
+	      && !DECL_EXTERNAL (var) && !grp_of (var))
+	    {
+	      location_t vl = UNKNOWN_LOCATION;
+	      if (const char *vg = tzd_var_group (IDENTIFIER_POINTER (d.id),
+						  &vl))
+		grp_mark_var (var, vg, NULL, NULL, d.loc, vl);
+	    }
+	  /* `// @tzd member=FUNCTION:VARIABLE.F ...`: a variable of an
+	     unnamed struct or union type in a function.  */
+	  if (!file_scope && current_function_decl && VAR_P (var)
+	      && DECL_NAME (var) && DECL_NAME (current_function_decl)
+	      && RECORD_OR_UNION_TYPE_P (TREE_TYPE (var))
+	      && !type_name_str (TREE_TYPE (var)))
+	    {
+	      char *root
+		= concat (IDENTIFIER_POINTER (DECL_NAME (current_function_decl)),
+			  ":", IDENTIFIER_POINTER (DECL_NAME (var)), NULL);
+	      apply_reach_paths (root, TREE_TYPE (var), d.loc);
+	      free (root);
 	    }
 	  var_slot_align (var);
 	  if (!file_scope && VAR_P (var) && !TREE_STATIC (var)
@@ -11090,6 +13268,25 @@ tzd_vregs_clear_fn (void)
       = libd_decl ("tzd_vregs_clear",
 		   build_function_type_list (void_type_node, NULL_TREE));
   return tzd_vregs_clear_decl;
+}
+
+/* For the flow pass (tzd-pass.cc, task #124): the group of member F
+   when F has a declared reach (in any function, a writer or not), else
+   NULL; and the tag or typedef name of record type T.  */
+const char *
+tzd_field_group (tree f)
+{
+  tree st = DECL_CONTEXT (f);
+  if (!st || !RECORD_OR_UNION_TYPE_P (st))
+    return NULL;
+  const char *spec = member_reach_spec (st, f);
+  return spec ? reach_spec_group (spec) : NULL;
+}
+
+const char *
+tzd_type_name (tree t)
+{
+  return type_name_str (t);
 }
 
 static void init_shadow_decls (void);
@@ -11933,6 +14130,19 @@ tzd_parse_file (void)
       symtab->finalize_toplevel_asm (build_string (sizeof ref - 1, ref));
     }
 
+  /* `#pragma tzd arg_block`: a program-wide request to the run time.
+     The reference links libc2d's argblock.o in; the start-up code finds
+     it through a weak reference.  One entry per program (COMDAT).  */
+  if (tzd_pragma_arg_block)
+    {
+      if (flag_tzd_kernel)
+	error ("%<#pragma tzd arg_block%> is for user programs");
+      static const char ref[]
+	= "\t.pushsection .tzd_request,\"aG\",@progbits,__tzd_arg_block_ref,comdat\n"
+	  "\t.balign 8\n\t.quad tzd_arg_block\n\t.popsection";
+      symtab->finalize_toplevel_asm (build_string (sizeof ref - 1, ref));
+    }
+
   while (peek ().kind != TZD_EOF)
     {
       PROGRESS_GUARD;
@@ -11984,7 +14194,15 @@ tzd_parse_file (void)
 	  rest_of_decl_compilation (d, 1, 0);
 	}
     }
+  check_names ();
+  if (seen_error ())
+    return;
   emit_grp_table ();
+  emit_grp_strings ();
+  emit_gl_table ();
+  emit_mem_table ();
+  emit_flow_seeds ();
+  emit_nm_table ();
   /* The static pointer registrations are emitted after compilation
      (tzd_emit_shinit_late).  */
 }

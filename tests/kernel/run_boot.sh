@@ -5,7 +5,8 @@
 # mode (the guest is on the LAN side and may reach outside, for outward tests); only
 # 127.0.0.1:$PORT on the host is forwarded to the guest's port 80.
 #   tests/kernel/run_boot.sh [port]      (KERNEL=<bzImage> to boot another build;
-#   MEM=<MiB> guest memory, default 256; TIMEOUT=<s>, default 90)
+#   MEM=<MiB> guest memory, default 256; TIMEOUT=<s>, default 90.  The TzD
+#   kernel needs MEM=1024 (its table of bounds is 512 MB) and TIMEOUT=150.)
 T=$(cd "$(dirname "$0")" && pwd); R=$T/../..
 V=${KVER:-6.12.84}; W=$R/work/linux; PORT=${1:-18080}
 K=${KERNEL:-$W/build-base/arch/x86/boot/bzImage}

@@ -20,6 +20,7 @@
    MAP_NORESERVE and filled lazily, so only touched pages cost memory.  */
 #include <d/pointer.h>
 #include "sys.h"
+#include "hold.h"
 
 #define SH_ADDR_BITS 47
 #define SH_SEC_BITS  22                       /* bytes covered per secondary */
@@ -39,9 +40,193 @@ typedef struct tzd_sh_ent {
 #define SH_DANGLING ((tzd_size_t) 0xdead10ca1UL)
 
 static tzd_sh_ent **sh_pri;
-
 void tzd_trap_slot(const char *msg, const void *slot, const void *value)
     __attribute__((noreturn));
+
+/* Threads (task #83 step 4).  Until the program starts its second thread
+   (tzd_mt, set by libd's pthread_create before the first clone, never
+   cleared) every access is plain, as before.  From then on an entry is
+   read and written under a sequence lock: SH_NSTRIPE counters, the
+   slot's address picks one.  A writer makes its counter odd (CAS), writes
+   the four fields and makes it even again; a reader takes the fields
+   only between two equal even readings.  So no reader ever combines the
+   address of one store with the bounds of another (a torn entry would be
+   forged bounds).  Readers write nothing.
+
+   A signal handler can run on a thread that is in the middle of a write.
+   The writer records itself (its thread pointer, %fs:0) and the slot: a
+   nested access to another slot of the same stripe goes ahead (the outer
+   writer still holds the stripe, other threads still wait), one to the
+   very slot being written traps.  Nothing waits for itself.  */
+int tzd_mt;
+#define SH_NSTRIPE 4096
+static unsigned long sh_seq[SH_NSTRIPE];
+static unsigned long sh_own[SH_NSTRIPE];
+static const void *sh_own_slot[SH_NSTRIPE];
+#define SH_NOLOCK (~0U)
+
+static unsigned sh_stripe(const void *slot)
+{
+    return (unsigned) (((tzd_size_t) slot >> 3) & (SH_NSTRIPE - 1));
+}
+
+static unsigned long sh_self(void)
+{
+    unsigned long t;
+    __asm__ volatile("mov %%fs:0,%0" : "=r"(t));
+    return t;
+}
+
+static void sh_wait(unsigned long *n)
+{
+    if (++*n & 1023) {
+        __builtin_ia32_pause();
+        return;
+    }
+    {
+        long r;
+        __asm__ volatile("syscall" : "=a"(r) : "0"(24L) /* sched_yield */
+                         : "rcx", "r11", "memory");
+        (void) r;
+    }
+}
+
+/* Take the stripe of SLOT for writing.  SH_NOLOCK: nothing to release
+   (one thread, or nested inside this thread's own write).  */
+static unsigned sh_wlock(const void *slot)
+{
+    unsigned i;
+    unsigned long n = 0;
+    if (!__atomic_load_n(&tzd_mt, __ATOMIC_ACQUIRE))
+        return SH_NOLOCK;
+    i = sh_stripe(slot);
+    for (;;) {
+        unsigned long v = __atomic_load_n(&sh_seq[i], __ATOMIC_RELAXED);
+        if (!(v & 1)) {
+            if (__atomic_compare_exchange_n(&sh_seq[i], &v, v + 1, 0,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&sh_own_slot[i], slot, __ATOMIC_RELAXED);
+                __atomic_store_n(&sh_own[i], sh_self(), __ATOMIC_RELAXED);
+                return i;
+            }
+            continue;
+        }
+        if (__atomic_load_n(&sh_own[i], __ATOMIC_RELAXED) == sh_self()) {
+            if (__atomic_load_n(&sh_own_slot[i], __ATOMIC_RELAXED) == slot)
+                tzd_trap_slot("tzd: pointer slot stored to by a signal handler "
+                              "while its own thread was storing to it\n", slot, 0);
+            return SH_NOLOCK;
+        }
+        sh_wait(&n);
+    }
+}
+
+static void sh_wunlock(unsigned i)
+{
+    if (i == SH_NOLOCK)
+        return;
+    __atomic_store_n(&sh_own[i], 0, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&sh_seq[i], 1, __ATOMIC_RELEASE);
+}
+
+/* A consistent copy of entry E of SLOT.  */
+static void sh_snap(const void *slot, const tzd_sh_ent *e, tzd_sh_ent *o)
+{
+    unsigned i;
+    unsigned long n = 0;
+    if (!__atomic_load_n(&tzd_mt, __ATOMIC_ACQUIRE)) {
+        *o = *e;
+        return;
+    }
+    i = sh_stripe(slot);
+    for (;;) {
+        unsigned long v = __atomic_load_n(&sh_seq[i], __ATOMIC_ACQUIRE);
+        if (v & 1) {
+            if (__atomic_load_n(&sh_own[i], __ATOMIC_RELAXED) == sh_self()) {
+                if (__atomic_load_n(&sh_own_slot[i], __ATOMIC_RELAXED) == slot)
+                    tzd_trap_slot("tzd: pointer slot read by a signal handler "
+                                  "while its own thread was storing to it\n", slot, 0);
+                *o = *e;
+                return;
+            }
+            sh_wait(&n);
+            continue;
+        }
+        o->addr = __atomic_load_n(&e->addr, __ATOMIC_RELAXED);
+        o->base = __atomic_load_n(&e->base, __ATOMIC_RELAXED);
+        o->size = __atomic_load_n(&e->size, __ATOMIC_RELAXED);
+        o->live = __atomic_load_n(&e->live, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&sh_seq[i], __ATOMIC_RELAXED) == v)
+            return;
+    }
+}
+
+/* A consistent copy of entry E of SLOT together with the 8 bytes in the
+   slot: with threads, a pointer store writes both under the stripe lock
+   (tzd_sh_store), so a reader never pairs the value of one store with
+   the entry of another (no false "overwritten" trap in lock-free code).  */
+static void sh_snapv(const void *slot, const tzd_sh_ent *e, tzd_sh_ent *o, char **v)
+{
+    unsigned i;
+    unsigned long n = 0;
+    if (!__atomic_load_n(&tzd_mt, __ATOMIC_ACQUIRE)) {
+        *v = *(char *const volatile *) slot;
+        *o = *e;
+        return;
+    }
+    i = sh_stripe(slot);
+    for (;;) {
+        unsigned long s0 = __atomic_load_n(&sh_seq[i], __ATOMIC_ACQUIRE);
+        if (s0 & 1) {
+            if (__atomic_load_n(&sh_own[i], __ATOMIC_RELAXED) == sh_self()) {
+                if (__atomic_load_n(&sh_own_slot[i], __ATOMIC_RELAXED) == slot)
+                    tzd_trap_slot("tzd: pointer slot read by a signal handler "
+                                  "while its own thread was storing to it\n", slot, 0);
+                *v = *(char *const volatile *) slot;
+                *o = *e;
+                return;
+            }
+            sh_wait(&n);
+            continue;
+        }
+        *v = __atomic_load_n((char *const *) slot, __ATOMIC_RELAXED);
+        o->addr = __atomic_load_n(&e->addr, __ATOMIC_RELAXED);
+        o->base = __atomic_load_n(&e->base, __ATOMIC_RELAXED);
+        o->size = __atomic_load_n(&e->size, __ATOMIC_RELAXED);
+        o->live = __atomic_load_n(&e->live, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&sh_seq[i], __ATOMIC_RELAXED) == s0)
+            return;
+    }
+}
+
+/* Write all of entry E of SLOT.  */
+static void sh_put(const void *slot, tzd_sh_ent *e, char *addr, char *base,
+                   tzd_size_t size, tzd_size_t live)
+{
+    unsigned k = sh_wlock(slot);
+    e->addr = addr;
+    e->base = base;
+    e->size = size;
+    e->live = live;
+    sh_wunlock(k);
+}
+
+/* Entry E of SLOT is no longer live.  */
+static void sh_kill(const void *slot, tzd_sh_ent *e)
+{
+    unsigned k = sh_wlock(slot);
+    e->live = 0;
+    sh_wunlock(k);
+}
+
+static void sh_bit_set(unsigned long *w, unsigned long bit)
+{
+    if (!(__atomic_load_n(w, __ATOMIC_RELAXED) & bit))
+        __atomic_fetch_or(w, bit, __ATOMIC_RELAXED);
+}
+
 static void sh_fail(const char *msg) __attribute__((noreturn));
 static void sh_fail(const char *msg)
 {
@@ -91,8 +276,28 @@ static tzd_sh_ent *sh_find(const void *slot)
     tzd_sh_ent *sec;
     if (!sh_page_used(a))
         return 0;
-    sec = sh_pri[a >> SH_SEC_BITS];
+    sec = __atomic_load_n(&sh_pri[a >> SH_SEC_BITS], __ATOMIC_ACQUIRE);
+    if (!sec)
+        return 0;
     return &sec[(a & ((1UL << SH_SEC_BITS) - 1)) >> 3];
+}
+
+/* The first entry anywhere: the three maps, once (sh_used and sh_live are
+   published before sh_pri, which readers test).  */
+static void sh_init_tables(void)
+{
+    tzd_lk_take(TZD_LK_SHINIT);
+    if (!sh_pri) {
+        tzd_sh_ent **pri = (tzd_sh_ent **) tzd_sys_mmap_noreserve(SH_PRI_N * sizeof *sh_pri);
+        unsigned long *used = (unsigned long *) tzd_sys_mmap_noreserve(SH_USED_BYTES);
+        unsigned long *live = (unsigned long *) tzd_sys_mmap_noreserve(SH_LIVE_BYTES);
+        if (!pri || !used || !live)
+            sh_fail("libc2d: cannot map the pointer bounds table\n");
+        sh_live = live;
+        __atomic_store_n(&sh_used, used, __ATOMIC_RELEASE);
+        __atomic_store_n(&sh_pri, pri, __ATOMIC_RELEASE);
+    }
+    tzd_lk_drop(TZD_LK_SHINIT);
 }
 
 /* Entry for slot, creating the tables as needed.  */
@@ -101,21 +306,22 @@ static tzd_sh_ent *sh_get(const void *slot)
     tzd_size_t a = sh_index_check(slot);
     tzd_sh_ent **pp;
     tzd_size_t pg = a >> 12;
-    if (!sh_pri) {
-        sh_pri = (tzd_sh_ent **) tzd_sys_mmap_noreserve(SH_PRI_N * sizeof *sh_pri);
-        sh_used = (unsigned long *) tzd_sys_mmap_noreserve(SH_USED_BYTES);
-        sh_live = (unsigned long *) tzd_sys_mmap_noreserve(SH_LIVE_BYTES);
-        if (!sh_pri || !sh_used || !sh_live)
-            sh_fail("libc2d: cannot map the pointer bounds table\n");
-    }
+    if (!__atomic_load_n(&sh_pri, __ATOMIC_ACQUIRE))
+        sh_init_tables();
     pp = &sh_pri[a >> SH_SEC_BITS];
-    if (!*pp) {
-        *pp = (tzd_sh_ent *) tzd_sys_mmap_noreserve(SH_SEC_N * sizeof(tzd_sh_ent));
-        if (!*pp)
+    if (!__atomic_load_n(pp, __ATOMIC_ACQUIRE)) {
+        /* Two threads may map one secondary each: one wins, the other
+           gives its mapping back (nothing was written to it).  */
+        tzd_sh_ent *sec = (tzd_sh_ent *) tzd_sys_mmap_noreserve(SH_SEC_N * sizeof(tzd_sh_ent));
+        tzd_sh_ent *none = 0;
+        if (!sec)
             sh_fail("libc2d: cannot map the pointer bounds table\n");
+        if (!__atomic_compare_exchange_n(pp, &none, sec, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            tzd_sys_munmap(sec, SH_SEC_N * sizeof(tzd_sh_ent));
     }
-    sh_used[pg >> 6] |= 1UL << (pg & 63);
-    sh_live[a >> 9] |= 1UL << ((a >> 3) & 63);
+    sh_bit_set(&sh_used[pg >> 6], 1UL << (pg & 63));
+    sh_bit_set(&sh_live[a >> 9], 1UL << ((a >> 3) & 63));
     return &(*pp)[(a & ((1UL << SH_SEC_BITS) - 1)) >> 3];
 }
 
@@ -177,24 +383,35 @@ void tzd_sh_release(void *p, tzd_size_t n)
         }
         /* A run of used pages inside one secondary: one madvise.  */
         from = a;
+        sec = __atomic_load_n(&sh_pri[from >> SH_SEC_BITS], __ATOMIC_ACQUIRE);
         while (a < end && sh_page_used(a)
                && (a >> SH_SEC_BITS) == (from >> SH_SEC_BITS)) {
             pg = a >> 12;
-            sh_used[pg >> 6] &= ~(1UL << (pg & 63));
-            for (i = 0; i < 8; i++)
-                sh_live[(a >> 9) + i] = 0;
+            __atomic_fetch_and(&sh_used[pg >> 6], ~(1UL << (pg & 63)), __ATOMIC_RELAXED);
+            for (i = 0; i < 8; i++) {
+                unsigned long w = __atomic_exchange_n(&sh_live[(a >> 9) + i], 0,
+                                                      __ATOMIC_RELAXED);
+                /* With threads, each live entry dies under its lock before
+                   madvise zeroes the table page: a reader in another thread
+                   sees it whole or dead, never half zeroed.  */
+                while (w && __atomic_load_n(&tzd_mt, __ATOMIC_RELAXED)) {
+                    unsigned b = (unsigned) __builtin_ctzl(w);
+                    tzd_size_t slot = ((a >> 9) + i) * 512 + b * 8;
+                    w &= w - 1;
+                    sh_kill((void *) slot,
+                            &sec[(slot & ((1UL << SH_SEC_BITS) - 1)) >> 3]);
+                }
+            }
             a += 4096;
         }
-        sec = sh_pri[from >> SH_SEC_BITS];
         tzd_sys_madvise(&sec[(from & ((1UL << SH_SEC_BITS) - 1)) >> 3],
                         (a - from) / 8 * sizeof(tzd_sh_ent), 4 /* MADV_DONTNEED */);
     }
 }
 
-tzd_ptr tzd_sh_load(const void *slot)
+/* The pointer a slot holding V with entry E (0: none) yields, or a trap.  */
+static tzd_ptr sh_checked(const void *slot, char *v, const tzd_sh_ent *e)
 {
-    char *v = *(char *const *) slot;
-    tzd_sh_ent *e = sh_find(slot);
     tzd_ptr p;
     if (e && e->live && e->addr == v) {
         p.addr = e->addr;
@@ -219,6 +436,23 @@ tzd_ptr tzd_sh_load(const void *slot)
                   slot, v);
 }
 
+tzd_ptr tzd_sh_load(const void *slot)
+{
+    tzd_sh_ent *f = sh_find(slot), snap;
+    char *v;
+    if (!f)
+        return sh_checked(slot, *(char *const volatile *) slot, 0);
+    sh_snapv(slot, f, &snap, &v);
+    return sh_checked(slot, v, &snap);
+}
+
+/* __atomic_load_n on a pointer slot (cc1tzd, task #83): the same as a
+   load, but not declared pure, so it is never merged or hoisted.  */
+tzd_ptr tzd_sh_load_atomic(const void *slot)
+{
+    return tzd_sh_load(slot);
+}
+
 /* A union's pointer member named by `#pragma tzd lazy_pointer` (task #70):
    the union may hold another member's bytes there (bash reads
    REDIRECTEE.filename while it holds the int dest).  Then the value comes
@@ -227,9 +461,14 @@ tzd_ptr tzd_sh_load(const void *slot)
    from it, traps.  A recorded pointer loads as usual.  */
 tzd_ptr tzd_sh_load_lazy(const void *slot)
 {
-    char *v = *(char *const *) slot;
-    tzd_sh_ent *e = sh_find(slot);
+    char *v;
+    tzd_sh_ent *f = sh_find(slot), snap, *e = 0;
     tzd_ptr p;
+    if (f) {
+        sh_snapv(slot, f, &snap, &v);
+        e = &snap;
+    } else
+        v = *(char *const volatile *) slot;
     if (e && e->live && e->addr == v) {
         p.addr = e->addr;
         p.base = e->base;
@@ -267,18 +506,18 @@ typedef struct { unsigned long slot, base, size; } sh_esc;
 static sh_esc *esc_tab;
 static tzd_size_t esc_cap, esc_n, esc_gone;
 static unsigned long esc_lo = ~0UL, esc_hi;   /* covers every noted object */
-static volatile int esc_lock;
 extern char __executable_start[] __attribute__((weak));
 extern char _end[] __attribute__((weak));
 
+/* No signal handler of the program starts on a thread that is in
+   here (hold.c, task #130): a handler's wipes and stores come here too.  */
 static void esc_enter(void)
 {
-    while (__atomic_exchange_n(&esc_lock, 1, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+    tzd_lk_take(TZD_LK_ESC);
 }
 static void esc_leave(void)
 {
-    __atomic_store_n(&esc_lock, 0, __ATOMIC_RELEASE);
+    tzd_lk_drop(TZD_LK_ESC);
 }
 
 /* An object that a release can end while a pointer to it is kept: not the
@@ -405,10 +644,14 @@ static void esc_release(tzd_size_t p, tzd_size_t n)
             continue;
         }
         e = sh_find((void *) x->slot);
-        if (e && e->live == 1 && (unsigned long) e->base == x->base) {
-            e->live = 0;
-            e->base = 0;
-            e->size = SH_DANGLING;      /* e->addr keeps the value */
+        if (e) {
+            unsigned k = sh_wlock((void *) x->slot);
+            if (e->live == 1 && (unsigned long) e->base == x->base) {
+                e->live = 0;
+                e->base = 0;
+                e->size = SH_DANGLING;      /* e->addr keeps the value */
+            }
+            sh_wunlock(k);
         }
         x->slot = ESC_GONE;
         esc_n--;
@@ -430,22 +673,38 @@ static void sh_copied(void *slot, const tzd_sh_ent *se)
         esc_note(slot, se->live == 1 ? v : tzd_ptr_null());
 }
 
-/* Record v as the bounds of slot, which already holds v.addr.  */
-static void sh_record(const void *slot, tzd_ptr v)
+/* Record v as the bounds of slot; with VALUE also write v.addr into the
+   slot, inside the same lock as the entry (sh_snapv).  */
+static void sh_record_value(void *slot, tzd_ptr v, int value)
 {
     tzd_sh_ent *e;
+    unsigned k;
     esc_note(slot, v);
     if (v.addr == 0 && v.base == 0) {
         e = sh_find(slot);
+        k = sh_wlock(slot);
+        if (value)
+            *(char *volatile *) slot = 0;
         if (e)
             e->live = 0;
+        sh_wunlock(k);
         return;
     }
     e = sh_get(slot);
+    k = sh_wlock(slot);
+    if (value)
+        *(char *volatile *) slot = v.addr;
     e->addr = v.addr;
     e->base = v.base;
     e->size = v.size;
     e->live = 1;
+    sh_wunlock(k);
+}
+
+/* Record v as the bounds of slot, which already holds v.addr.  */
+static void sh_record(const void *slot, tzd_ptr v)
+{
+    sh_record_value((void *) slot, v, 0);
 }
 
 /* Pointer store: write v.addr into the 8-byte slot and record its bounds.
@@ -454,9 +713,63 @@ static void sh_record(const void *slot, tzd_ptr v)
 void tzd_sh_store(void *slot, tzd_ptr v)
 {
     sh_index_check(slot);
-    *(char **) slot = v.addr;
-    sh_record(slot, v);
+    sh_record_value(slot, v, 1);
     tzd_hp_wrote(slot, 8);
+}
+
+/* __atomic_exchange_n on a pointer slot (cc1tzd, task #83): V goes in,
+   the old pointer comes out with the bounds it was stored with, as one
+   step under the stripe lock.  */
+tzd_ptr tzd_sh_xchg(void *slot, tzd_ptr v)
+{
+    tzd_sh_ent *e, old;
+    char *ov;
+    unsigned k;
+    sh_index_check(slot);
+    esc_note(slot, v);
+    e = sh_get(slot);
+    k = sh_wlock(slot);
+    ov = *(char *volatile *) slot;
+    old = *e;
+    *(char *volatile *) slot = v.addr;
+    e->addr = v.addr;
+    e->base = v.base;
+    e->size = v.size;
+    e->live = (v.addr == 0 && v.base == 0) ? 0 : 1;
+    sh_wunlock(k);
+    tzd_hp_wrote(slot, 8);
+    return sh_checked(slot, ov, &old);
+}
+
+/* __atomic_compare_exchange_n on a pointer slot (cc1tzd, task #83): if the
+   slot holds the address *EXP_SLOT holds, D goes in (returns 1); else the
+   slot's pointer, with its bounds, goes to *EXP_SLOT (returns 0).  The
+   comparison and the store are one step under the stripe lock.  */
+int tzd_sh_cas(void *slot, void *exp_slot, tzd_ptr d)
+{
+    tzd_ptr x = tzd_sh_load(exp_slot);
+    tzd_sh_ent *e, cur;
+    char *cv;
+    unsigned k;
+    sh_index_check(slot);
+    e = sh_get(slot);
+    k = sh_wlock(slot);
+    cv = *(char *volatile *) slot;
+    if (cv == x.addr) {
+        *(char *volatile *) slot = d.addr;
+        e->addr = d.addr;
+        e->base = d.base;
+        e->size = d.size;
+        e->live = (d.addr == 0 && d.base == 0) ? 0 : 1;
+        sh_wunlock(k);
+        esc_note(slot, d);
+        tzd_hp_wrote(slot, 8);
+        return 1;
+    }
+    cur = *e;
+    sh_wunlock(k);
+    tzd_sh_store(exp_slot, sh_checked(slot, cv, &cur));
+    return 0;
 }
 
 /* The slot already holds the value (static data, possibly read-only after
@@ -491,7 +804,12 @@ void tzd_sh_clear(void *p, tzd_size_t n)
             a = stop;
             continue;
         }
-        e = &sh_pri[a >> SH_SEC_BITS][(a & ((1UL << SH_SEC_BITS) - 1)) >> 3];
+        e = __atomic_load_n(&sh_pri[a >> SH_SEC_BITS], __ATOMIC_ACQUIRE);
+        if (!e) {
+            a = stop;
+            continue;
+        }
+        e += (a & ((1UL << SH_SEC_BITS) - 1)) >> 3;
         /* Within the page: by the slot bits, a word (64 slots, 512
            bytes) at a time.  */
         while (a < stop) {
@@ -500,12 +818,13 @@ void tzd_sh_clear(void *p, tzd_size_t n)
             tzd_size_t hi = (lasts >> 6) == (i >> 6) ? (lasts & 63) : 63;
             unsigned long m = (hi == 63 ? ~0UL : (1UL << (hi + 1)) - 1)
                               & ~((1UL << lo) - 1);
-            unsigned long w = sh_live[i >> 6] & m;
-            sh_live[i >> 6] &= ~m;
+            unsigned long w = __atomic_load_n(&sh_live[i >> 6], __ATOMIC_RELAXED) & m;
+            if (w)
+                w = __atomic_fetch_and(&sh_live[i >> 6], ~m, __ATOMIC_RELAXED) & m;
             while (w) {
                 unsigned b = (unsigned) __builtin_ctzl(w);
                 w &= w - 1;
-                e[b - lo].live = 0;
+                sh_kill((void *) ((i - lo + b) << 3), &e[b - lo]);
                 if (esc_n)
                     esc_note((void *) ((i - lo + b) << 3), tzd_ptr_null());
             }
@@ -560,8 +879,19 @@ static void sh_wipe_bytes(void *p, tzd_size_t n)
     __asm__ volatile ("" : : "r"(b) : "memory");
 }
 
+/* [p, p+n) stops existing without being written (munmap, a thread's
+   stack and TLS going away): the slots kept pointing in here get the
+   dangling mark and the entries inside are dropped.  */
+void tzd_sh_gone(void *p, tzd_size_t n)
+{
+    tzd_reach_purge(p, n);
+    esc_release((tzd_size_t) p, n);
+    tzd_sh_clear(p, n);
+}
+
 void tzd_sh_wipe(void *p, tzd_size_t n)
 {
+    tzd_reach_purge(p, n);              /* no reach outlives the memory */
     tzd_sh_wipe_data(p, n);             /* also marks slots pointing here */
     tzd_sh_clear(p, n);
 }
@@ -599,9 +929,14 @@ void tzd_sh_copy(void *dst, const void *src, tzd_size_t n)
         s += lead;
         if (d < s) {
             for (i = 0; i < cnt; i++) {
-                tzd_sh_ent *se = sh_find((void *) (s + i * 8));
+                tzd_sh_ent *sf = sh_find((void *) (s + i * 8)), snap, *se = 0;
+                if (sf) {
+                    sh_snap((void *) (s + i * 8), sf, &snap);
+                    se = &snap;
+                }
                 if (se && se->live) {
-                    *sh_get((void *) (d + i * 8)) = *se;
+                    sh_put((void *) (d + i * 8), sh_get((void *) (d + i * 8)),
+                           se->addr, se->base, se->size, se->live);
                     sh_copied((void *) (d + i * 8), se);
                 }
                 else
@@ -609,9 +944,14 @@ void tzd_sh_copy(void *dst, const void *src, tzd_size_t n)
             }
         } else {
             for (i = cnt; i > 0; i--) {
-                tzd_sh_ent *se = sh_find((void *) (s + (i - 1) * 8));
+                tzd_sh_ent *sf = sh_find((void *) (s + (i - 1) * 8)), snap, *se = 0;
+                if (sf) {
+                    sh_snap((void *) (s + (i - 1) * 8), sf, &snap);
+                    se = &snap;
+                }
                 if (se && se->live) {
-                    *sh_get((void *) (d + (i - 1) * 8)) = *se;
+                    sh_put((void *) (d + (i - 1) * 8), sh_get((void *) (d + (i - 1) * 8)),
+                           se->addr, se->base, se->size, se->live);
                     sh_copied((void *) (d + (i - 1) * 8), se);
                 }
                 else
@@ -688,21 +1028,23 @@ void tzd_sh_record_typed(void *slot, tzd_ptr v, tzd_size_t id)
     if (v.addr == 0) {
         e = sh_find(slot);
         if (e)
-            e->live = 0;
+            sh_kill(slot, e);
         return;
     }
     e = sh_get(slot);
-    e->addr = v.addr;
-    e->base = v.base;
-    e->size = v.size;
-    e->live = id;
+    sh_put(slot, e, v.addr, v.base, v.size, id);
 }
 
 tzd_ptr tzd_sh_load_typed(const void *slot, tzd_size_t id)
 {
-    char *v = *(char *const *) slot;
-    tzd_sh_ent *e = sh_find(slot);
+    char *v;
+    tzd_sh_ent *f = sh_find(slot), snap, *e = 0;
     tzd_ptr p;
+    if (f) {
+        sh_snapv(slot, f, &snap, &v);
+        e = &snap;
+    } else
+        v = *(char *const volatile *) slot;
     if (v == 0)
         return tzd_ptr_null();
     if (e && e->live > 1 && e->addr == v && (id == 0 || e->live == id)) {
@@ -746,7 +1088,11 @@ static void sh_init_typed(void)
    Returns 0 when the slot has no entry.  */
 int tzd_sh_peek(const void *slot, tzd_ptr *out)
 {
-    tzd_sh_ent *e = sh_find(slot);
+    tzd_sh_ent *f = sh_find(slot), snap, *e = 0;
+    if (f) {
+        sh_snap(slot, f, &snap);
+        e = &snap;
+    }
     if (!e || !e->live)
         return 0;
     out->addr = e->addr;
@@ -763,5 +1109,15 @@ int tzd_sh_match(const void *slot)
     if ((tzd_size_t) slot & 7)
         return 0;                      /* packed host field: never recorded */
     e = sh_find(slot);
-    return e && e->live && e->addr == *(char *const *) slot;
+    if (!e)
+        return 0;
+    {
+        tzd_sh_ent snap;
+        sh_snap(slot, e, &snap);
+        return snap.live && snap.addr == *(char *const *) slot;
+    }
 }
+
+/* For the search that follows a group's pointers (pointer.h, TZD_FLOW):
+   tzd_sh_clear forgets the bounds kept for a range; it stores nothing.  */
+TZD_FLOW("f tzd_sh_clear 2 0 tzd_sh_clear shadow.c\\n");

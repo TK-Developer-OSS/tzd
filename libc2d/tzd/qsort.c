@@ -22,16 +22,19 @@ struct cmpctx {
     void *arg;
 };
 
+// @tzd group=qsort,qsort_r
 static int compare(const struct cmpctx *c, const void *a, const void *b)
 {
     return c->cmp_r ? c->cmp_r(a, b, c->arg) : c->cmp(a, b);
 }
 
+// @tzd group=qsort,qsort_r
 static char *elt(char *base, size_t i, size_t sz)
 {
     return __tzd_narrow(base + i * sz, sz);
 }
 
+// @tzd group=qsort,qsort_r
 static void swap(char *base, size_t i, size_t j, size_t sz, char *tmp)
 {
     tzd_memcpy(tmp, elt(base, i, sz), sz);
@@ -39,6 +42,7 @@ static void swap(char *base, size_t i, size_t j, size_t sz, char *tmp)
     tzd_memcpy(elt(base, j, sz), tmp, sz);
 }
 
+// @tzd group=qsort,qsort_r
 static void sift(char *base, size_t root, size_t n, size_t sz,
                  const struct cmpctx *cmp, char *tmp)
 {
@@ -55,6 +59,7 @@ static void sift(char *base, size_t root, size_t n, size_t sz,
     }
 }
 
+// @tzd group=qsort,qsort_r
 static void sort_with(void *vbase, size_t n, size_t sz, const struct cmpctx *cmp)
 {
     char *base = vbase, *m, *tmp;
@@ -81,6 +86,7 @@ static void sort_with(void *vbase, size_t n, size_t sz, const struct cmpctx *cmp
     tzd_free(m);
 }
 
+// @tzd group=qsort
 void tzd_qsort(void *vbase, size_t n, size_t sz, tzd_cmp_fn cmp)
 {
     struct cmpctx c = { cmp, 0, 0 };
@@ -88,6 +94,7 @@ void tzd_qsort(void *vbase, size_t n, size_t sz, tzd_cmp_fn cmp)
 }
 
 /* qsort_r (glibc): the comparator also gets the caller's ARG.  */
+// @tzd group=qsort_r
 void tzd_qsort_r(void *vbase, size_t n, size_t sz, tzd_cmp_r_fn cmp, void *arg)
 {
     struct cmpctx c = { 0, cmp, arg };
@@ -96,6 +103,7 @@ void tzd_qsort_r(void *vbase, size_t n, size_t sz, tzd_cmp_r_fn cmp, void *arg)
 
 /* bsearch: each element handed to the comparator bounded to itself; the
    result bounded to the array (as a pointer into it).  */
+// @tzd group=bsearch
 void *tzd_bsearch(const void *key, const void *base, size_t n, size_t sz,
                   tzd_cmp_fn cmp)
 {

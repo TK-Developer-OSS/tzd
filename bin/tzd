@@ -7,9 +7,14 @@
 # linked when producing an executable.  Other options pass through to GCC.
 #
 #   --nolibc   link with libc2d only (own _start, no glibc)
+#   --libd     the scratch system's C library (task #83): musl compiled by
+#              cc1tzd (work/libd), static, no host libc and no raw
+#              boundary: libd's headers are ordinary Managed C
 #   --host     use the host's system headers and libc (raw-C boundary:
 #              declarations in system headers keep native pointers;
 #              provisional, task #14).  Used for Apache.
+#   --reach-limit=N   (link) how many members with a reach may be open at
+#              one time in the program (task #122; default 163840)
 #
 # Env: TZD_GCC=<build dir holding xgcc and cc1tzd> (default: work/build-c/gcc)
 set -e
@@ -18,14 +23,25 @@ GCCDIR=${TZD_GCC:-$ROOT/work/build-c/gcc}
 [ -x "$GCCDIR/xgcc" ] && [ -x "$GCCDIR/cc1tzd" ] || {
   echo "tzd: compiler not built in $GCCDIR (set TZD_GCC)" >&2; exit 1; }
 
-args=() ; link=1 ; prev= ; nolibc=0 ; host=0
+args=() ; link=1 ; prev= ; nolibc=0 ; host=0 ; libd=0 ; out=a.out ; limit=
 for a in "$@"; do
+  [ "$prev" = -o ] && out=$a
   case "$a" in
     --nolibc) nolibc=1; continue ;;
     --host) host=1; continue ;;
+    --libd) libd=1; continue ;;
+    --reach-limit=*) limit=${a#--reach-limit=}
+      case $limit in ''|*[!0-9]*) echo "tzd: --reach-limit=N takes a number" >&2; exit 1 ;; esac
+      continue ;;
     -c|-S|-E|-fsyntax-only) link=0 ;;
   esac
-  if [ "$prev" != "-o" ] && [[ "$a" == *.c || "$a" == *.d ]]; then
+  # The value of an option that takes a separate argument is never a
+  # source file (CMake's `-MF foo.c.o.d` ends in .d, TzD's own suffix).
+  case "$prev" in
+    -o|-MF|-MT|-MQ|-include|-imacros|-isystem|-iquote|-idirafter|-x|-Xlinker)
+      args+=("$a"); prev=$a; continue ;;
+  esac
+  if [[ "$a" == *.c || "$a" == *.d ]]; then
     args+=(-x tzd "$a" -x none)
   else
     args+=("$a")
@@ -33,7 +49,96 @@ for a in "$@"; do
   prev=$a
 done
 
+# Compile, and for a link check the result (the start-up checks the same,
+# libc2d reach.c and names.c).  A program that breaks a rule is not left
+# behind.
+#  - One group has one list of names in the whole program (section
+#    tzd_grps holds every unit's "G:W1,W2;O1").
+#  - A name in a list is unique (task #120): the own name of one function
+#    only, and not both a group name given to functions and the own name
+#    of a function that was not given it.  Sections tzd_nm
+#    { name, function, how, where } and tzd_gl { group, name, kind } hold
+#    ids (addresses); the text of a name is only looked up for the message.
+tmp=
+run() {
+  if [ $link = 0 ]; then exec "$@"; fi
+  local rc=0
+  "$@" || rc=$?
+  if [ $rc != 0 ] || [ ! -f "$out" ]; then [ -z "$tmp" ] || rm -rf "$tmp"; exit $rc; fi
+  [ -n "$tmp" ] || tmp=$(mktemp -d) || exit 1
+  local t=$tmp/sec bad=0
+  if objcopy -O binary --only-section=tzd_grps "$out" "$t" 2>/dev/null && [ -s "$t" ]; then
+    tr '\0' '\n' <"$t" | awk -F: 'NF { if (($1 in w) && w[$1] != $0) {
+           printf "tzd: group %s has different lists in different translation units: %s and %s\n", $1, w[$1], $0 > "/dev/stderr"; bad = 1 }
+         w[$1] = $0 } END { exit bad }' || bad=1
+  fi
+  if objcopy -O binary --only-section=tzd_gl "$out" "$tmp/gl" 2>/dev/null && [ -s "$tmp/gl" ] \
+     && objcopy -O binary --only-section=tzd_nm "$out" "$tmp/nm" 2>/dev/null && [ -s "$tmp/nm" ]; then
+    { nm "$out" 2>/dev/null | awk '$3 ~ /^__tzd_nm_/ { print "S", $1, substr($3, 10) }'
+      od -An -v -tx8 -w24 "$tmp/gl" | awk '{ print "L", $1, $2, $3 }'
+      od -An -v -tx8 -w32 "$tmp/nm" | awk '{ print "N", $1, $2, $3, $4 }'
+    } | awk '
+      function text(id) { return (id in sym) ? sym[id] : "at " id }
+      function stop(id) {
+        if (!(id in said))
+          printf "tzd: the name %s in a writer= or onetime= list is not unique: it is the name of more than one function, or a group name and the name of a function that was not given it.  Give the functions their own group names (// @tzd group=NAME on the function) and list those\n", text(id) > "/dev/stderr"
+        said[id] = 1; bad = 1 }
+      $1 == "S" { n = $3; out = ""
+        while (match(n, /_(_|[0-9A-Fa-f][0-9A-Fa-f])/)) {
+          c = substr(n, RSTART + 1, RLENGTH - 1)
+          out = out substr(n, 1, RSTART - 1) (c == "_" ? "_" : sprintf("%c", strtonum("0x" c)))
+          n = substr(n, RSTART + RLENGTH) }
+        sym[$2] = out n }
+      $1 == "L" && $3 !~ /^0+$/ { listed[$3] = 1 }
+      $1 == "N" && ($2 in listed) && $3 !~ /^0+$/ {
+        if ($4 + 0 == 1 || $4 ~ /^0*1$/) {
+          if (($2 in own) && own[$2] != $3 && where[$2] != $5) stop($2)
+          own[$2] = $3; where[$2] = $5 }
+        else { given[$2, $3] = 1; any[$2] = 1 } }
+      END { for (id in own) if ((id in any) && !((id, own[id]) in given)) stop(id)
+            exit bad }' || bad=1
+  fi
+  # Where the pointers to the members of each group can go (task #124,
+  # bin/tzd-flow): the functions that may reach past a member and are
+  # not named by its group are listed here, before the program runs.  A
+  # place where the search cannot follow the pointer is an error (a
+  # function that cc1tzd did not compile, until the group names it).
+  # TZD_FLOW=list: such a place is listed only.  TZD_FLOW=off: no search.
+  if [ $bad = 0 ] && [ "${TZD_FLOW:-strict}" != off ] && [ -s "$t" ]; then
+    if [ "${TZD_FLOW:-strict}" = list ]; then "$ROOT/bin/tzd-flow" "$out" >&2
+    else "$ROOT/bin/tzd-flow" --strict "$out" >&2 || bad=1; fi
+  fi
+  rm -rf "$tmp"
+  [ $bad = 0 ] || { rm -f "$out"; exit 1; }
+  exit 0
+}
+
 extra=() ; pre=()
+# The limit is a variable of the runtime (weak there): the program's own
+# definition takes its place.
+if [ $link = 1 ] && [ -n "$limit" ]; then
+  tmp=$(mktemp -d) || exit 1
+  echo "unsigned long tzd_reach_limit = ${limit}ul;" \
+    | "$GCCDIR/xgcc" -B"$GCCDIR/" -x c -c - -o "$tmp/limit.o" || { rm -rf "$tmp"; exit 1; }
+  pre+=("$tmp/limit.o")
+fi
+if [ $libd = 1 ]; then
+  M=$ROOT/work/libd/musl; LD=$ROOT/work/libd/lib/libd.a
+  [ -f "$LD" ] || { echo "tzd: libd not built (libd/build.sh)" >&2; exit 1; }
+  inc=(-nostdinc -include "$ROOT/libd/tzd-libd.h")
+  # libd's headers come after the program's own -I directories, where a
+  # system's /usr/include would be (gnulib's replacement headers must be
+  # found first and reach these with #include_next).  They stay -I, not
+  # -isystem: libd's headers are ordinary Managed C, not system headers.
+  sysinc=(-I"$M/include" -I"$M/obj/include" -I"$M/arch/x86_64" -I"$M/arch/generic"
+          -I"$ROOT/work/libd/kernel/include")
+  if [ $link = 1 ]; then
+    pre+=(-static -nostdlib -Wl,-u,_start)
+    extra+=(-Wl,--start-group "$LD" "$GCCDIR/libgcc.a" -Wl,--end-group)
+  fi
+  run "$GCCDIR/xgcc" -B"$GCCDIR/" "${inc[@]}" \
+       "${pre[@]}" "${args[@]}" "${sysinc[@]}" -fno-omit-frame-pointer "${extra[@]}"
+fi
 if [ $link = 1 ]; then
   [ -f "$ROOT/libc2d/build/libc2d.a" ] && [ -f "$ROOT/libc2d/build/crt0.o" ] || make -C "$ROOT/libc2d" >/dev/null
   if [ $nolibc = 1 ]; then
@@ -51,5 +156,5 @@ if [ $host = 1 ]; then
 else
   inc=(-nostdinc -I"$ROOT/include" -I"$ROOT/libc2d/include")
 fi
-exec "$GCCDIR/xgcc" -B"$GCCDIR/" "${inc[@]}" \
+run "$GCCDIR/xgcc" -B"$GCCDIR/" "${inc[@]}" \
      "${pre[@]}" "${args[@]}" -fno-omit-frame-pointer "${extra[@]}"

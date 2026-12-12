@@ -1,0 +1,615 @@
+# TzD (task #92): the unix VFS keeps its system calls in aSyscall[] as the
+# generic sqlite3_syscall_ptr; the os* macros cast them back with
+# __tzd_fncast, which checks at run time that the entry was registered with
+# that interface (task #61), instead of a plain cast cc1tzd rejects (#22).
+# Auto-extension entry points come back through __tzd_fncast the same way.
+# GCC builds unchanged.  (TzD annotations only; the other changes of the
+# first version were rolled back 2026-12-05, see tzos-rollback-plan.md.)
+--- a/sqlite3.c	2026-10-17 00:19:43.000000000 +0900
++++ b/sqlite3.c	2026-12-05 12:53:34.830378844 +0900
+@@ -41080,20 +41086,35 @@
+   sqlite3_syscall_ptr pDefault; /* Default value */
+ } aSyscall[] = {
+   { "open",         (sqlite3_syscall_ptr)posixOpen,  0  },
++#ifdef __TZD__
++#define osOpen      __tzd_fncast(int(*)(const char*,int,int), aSyscall[0].pCurrent)
++#else
+ #define osOpen      ((int(*)(const char*,int,int))aSyscall[0].pCurrent)
+-
++#endif
+   { "close",        (sqlite3_syscall_ptr)close,      0  },
++#ifdef __TZD__
++#define osClose     __tzd_fncast(int(*)(int), aSyscall[1].pCurrent)
++#else
+ #define osClose     ((int(*)(int))aSyscall[1].pCurrent)
+-
++#endif
+   { "access",       (sqlite3_syscall_ptr)access,     0  },
++#ifdef __TZD__
++#define osAccess    __tzd_fncast(int(*)(const char*,int), aSyscall[2].pCurrent)
++#else
+ #define osAccess    ((int(*)(const char*,int))aSyscall[2].pCurrent)
+-
++#endif
+   { "getcwd",       (sqlite3_syscall_ptr)getcwd,     0  },
++#ifdef __TZD__
++#define osGetcwd    __tzd_fncast(char*(*)(char*,size_t), aSyscall[3].pCurrent)
++#else
+ #define osGetcwd    ((char*(*)(char*,size_t))aSyscall[3].pCurrent)
+-
++#endif
+   { "stat",         (sqlite3_syscall_ptr)stat,       0  },
++#ifdef __TZD__
++#define osStat      __tzd_fncast(int(*)(const char*,struct stat*), aSyscall[4].pCurrent)
++#else
+ #define osStat      ((int(*)(const char*,struct stat*))aSyscall[4].pCurrent)
+-
++#endif
+ /*
+ ** The DJGPP compiler environment looks mostly like Unix, but it
+ ** lacks the fcntl() system call.  So redefine fcntl() to be something
+@@ -41105,54 +41126,84 @@
+ #define osFstat(a,b,c)    0
+ #else
+   { "fstat",        (sqlite3_syscall_ptr)fstat,      0  },
++#ifdef __TZD__
++#define osFstat     __tzd_fncast(int(*)(int,struct stat*), aSyscall[5].pCurrent)
++#else
+ #define osFstat     ((int(*)(int,struct stat*))aSyscall[5].pCurrent)
+ #endif
++#endif
+ 
+   { "ftruncate",    (sqlite3_syscall_ptr)ftruncate,  0  },
++#ifdef __TZD__
++#define osFtruncate __tzd_fncast(int(*)(int,off_t), aSyscall[6].pCurrent)
++#else
+ #define osFtruncate ((int(*)(int,off_t))aSyscall[6].pCurrent)
+-
++#endif
+   { "fcntl",        (sqlite3_syscall_ptr)fcntl,      0  },
++#ifdef __TZD__
++#define osFcntl     __tzd_fncast(int(*)(int,int,...), aSyscall[7].pCurrent)
++#else
+ #define osFcntl     ((int(*)(int,int,...))aSyscall[7].pCurrent)
+-
++#endif
+   { "read",         (sqlite3_syscall_ptr)read,       0  },
++#ifdef __TZD__
++#define osRead      __tzd_fncast(ssize_t(*)(int,void*,size_t), aSyscall[8].pCurrent)
++#else
+ #define osRead      ((ssize_t(*)(int,void*,size_t))aSyscall[8].pCurrent)
+-
++#endif
+ #if defined(USE_PREAD) || SQLITE_ENABLE_LOCKING_STYLE
+   { "pread",        (sqlite3_syscall_ptr)pread,      0  },
+ #else
+   { "pread",        (sqlite3_syscall_ptr)0,          0  },
+ #endif
++#ifdef __TZD__
++#define osPread     __tzd_fncast(ssize_t(*)(int,void*,size_t,off_t), aSyscall[9].pCurrent)
++#else
+ #define osPread     ((ssize_t(*)(int,void*,size_t,off_t))aSyscall[9].pCurrent)
+-
++#endif
+ #if defined(USE_PREAD64)
+   { "pread64",      (sqlite3_syscall_ptr)pread64,    0  },
+ #else
+   { "pread64",      (sqlite3_syscall_ptr)0,          0  },
+ #endif
++#ifdef __TZD__
++#define osPread64 __tzd_fncast(ssize_t(*)(int,void*,size_t,off64_t), aSyscall[10].pCurrent)
++#else
+ #define osPread64 ((ssize_t(*)(int,void*,size_t,off64_t))aSyscall[10].pCurrent)
+-
++#endif
+   { "write",        (sqlite3_syscall_ptr)write,      0  },
++#ifdef __TZD__
++#define osWrite     __tzd_fncast(ssize_t(*)(int,const void*,size_t), aSyscall[11].pCurrent)
++#else
+ #define osWrite     ((ssize_t(*)(int,const void*,size_t))aSyscall[11].pCurrent)
+-
++#endif
+ #if defined(USE_PREAD) || SQLITE_ENABLE_LOCKING_STYLE
+   { "pwrite",       (sqlite3_syscall_ptr)pwrite,     0  },
+ #else
+   { "pwrite",       (sqlite3_syscall_ptr)0,          0  },
+ #endif
+-#define osPwrite    ((ssize_t(*)(int,const void*,size_t,off_t))\
+-                    aSyscall[12].pCurrent)
+-
++#ifdef __TZD__
++#define osPwrite    __tzd_fncast(ssize_t(*)(int,const void*,size_t,off_t), aSyscall[12].pCurrent)
++#else
++#define osPwrite    ((ssize_t(*)(int,const void*,size_t,off_t))aSyscall[12].pCurrent)
++#endif
+ #if defined(USE_PREAD64)
+   { "pwrite64",     (sqlite3_syscall_ptr)pwrite64,   0  },
+ #else
+   { "pwrite64",     (sqlite3_syscall_ptr)0,          0  },
+ #endif
+-#define osPwrite64  ((ssize_t(*)(int,const void*,size_t,off64_t))\
+-                    aSyscall[13].pCurrent)
+-
++#ifdef __TZD__
++#define osPwrite64  __tzd_fncast(ssize_t(*)(int,const void*,size_t,off64_t), aSyscall[13].pCurrent)
++#else
++#define osPwrite64  ((ssize_t(*)(int,const void*,size_t,off64_t))aSyscall[13].pCurrent)
++#endif
+ #if defined(HAVE_FCHMOD)
+   { "fchmod",       (sqlite3_syscall_ptr)fchmod,          0  },
++#ifdef __TZD__
++#define osFchmod    __tzd_fncast(int(*)(int,mode_t), aSyscall[14].pCurrent)
++#else
+ #define osFchmod    ((int(*)(int,mode_t))aSyscall[14].pCurrent)
++#endif
+ #else
+   { "fchmod",       (sqlite3_syscall_ptr)0,               0  },
+ #define osFchmod(FID,MODE) 0
+@@ -41163,85 +41214,132 @@
+ #else
+   { "fallocate",    (sqlite3_syscall_ptr)0,                0 },
+ #endif
++#ifdef __TZD__
++#define osFallocate __tzd_fncast(int(*)(int,off_t,off_t), aSyscall[15].pCurrent)
++#else
+ #define osFallocate ((int(*)(int,off_t,off_t))aSyscall[15].pCurrent)
+-
++#endif
+   { "unlink",       (sqlite3_syscall_ptr)unlink,           0 },
++#ifdef __TZD__
++#define osUnlink    __tzd_fncast(int(*)(const char*), aSyscall[16].pCurrent)
++#else
+ #define osUnlink    ((int(*)(const char*))aSyscall[16].pCurrent)
+-
++#endif
+   { "openDirectory",    (sqlite3_syscall_ptr)openDirectory,      0 },
++#ifdef __TZD__
++#define osOpenDirectory __tzd_fncast(int(*)(const char*,int*), aSyscall[17].pCurrent)
++#else
+ #define osOpenDirectory ((int(*)(const char*,int*))aSyscall[17].pCurrent)
+-
++#endif
+   { "mkdir",        (sqlite3_syscall_ptr)mkdir,           0 },
++#ifdef __TZD__
++#define osMkdir     __tzd_fncast(int(*)(const char*,mode_t), aSyscall[18].pCurrent)
++#else
+ #define osMkdir     ((int(*)(const char*,mode_t))aSyscall[18].pCurrent)
+-
++#endif
+   { "rmdir",        (sqlite3_syscall_ptr)rmdir,           0 },
++#ifdef __TZD__
++#define osRmdir     __tzd_fncast(int(*)(const char*), aSyscall[19].pCurrent)
++#else
+ #define osRmdir     ((int(*)(const char*))aSyscall[19].pCurrent)
+-
++#endif
+ #if defined(HAVE_FCHOWN)
+   { "fchown",       (sqlite3_syscall_ptr)fchown,          0 },
+ #else
+   { "fchown",       (sqlite3_syscall_ptr)0,               0 },
+ #endif
++#ifdef __TZD__
++#define osFchown    __tzd_fncast(int(*)(int,uid_t,gid_t), aSyscall[20].pCurrent)
++#else
+ #define osFchown    ((int(*)(int,uid_t,gid_t))aSyscall[20].pCurrent)
+-
++#endif
+ #if defined(HAVE_FCHOWN)
+   { "geteuid",      (sqlite3_syscall_ptr)geteuid,         0 },
+ #else
+   { "geteuid",      (sqlite3_syscall_ptr)0,               0 },
+ #endif
++#ifdef __TZD__
++#define osGeteuid   __tzd_fncast(uid_t(*)(void), aSyscall[21].pCurrent)
++#else
+ #define osGeteuid   ((uid_t(*)(void))aSyscall[21].pCurrent)
+-
++#endif
+ #if (!defined(SQLITE_OMIT_WAL) || SQLITE_MAX_MMAP_SIZE>0) \
+   && !defined(SQLITE_WASI)
+   { "mmap",         (sqlite3_syscall_ptr)mmap,            0 },
+ #else
+   { "mmap",         (sqlite3_syscall_ptr)0,               0 },
+ #endif
++#ifdef __TZD__
++#define osMmap __tzd_fncast(void*(*)(void*,size_t,int,int,int,off_t), aSyscall[22].pCurrent)
++#else
+ #define osMmap ((void*(*)(void*,size_t,int,int,int,off_t))aSyscall[22].pCurrent)
+-
++#endif
+ #if (!defined(SQLITE_OMIT_WAL) || SQLITE_MAX_MMAP_SIZE>0) \
+   && !defined(SQLITE_WASI)
+   { "munmap",       (sqlite3_syscall_ptr)munmap,          0 },
+ #else
+   { "munmap",       (sqlite3_syscall_ptr)0,               0 },
+ #endif
++#ifdef __TZD__
++#define osMunmap __tzd_fncast(int(*)(void*,size_t), aSyscall[23].pCurrent)
++#else
+ #define osMunmap ((int(*)(void*,size_t))aSyscall[23].pCurrent)
+-
++#endif
+ #if HAVE_MREMAP && (!defined(SQLITE_OMIT_WAL) || SQLITE_MAX_MMAP_SIZE>0)
+   { "mremap",       (sqlite3_syscall_ptr)mremap,          0 },
+ #else
+   { "mremap",       (sqlite3_syscall_ptr)0,               0 },
+ #endif
++#ifdef __TZD__
++#define osMremap __tzd_fncast(void*(*)(void*,size_t,size_t,int,...), aSyscall[24].pCurrent)
++#else
+ #define osMremap ((void*(*)(void*,size_t,size_t,int,...))aSyscall[24].pCurrent)
+-
++#endif
+ #if !defined(SQLITE_OMIT_WAL) || SQLITE_MAX_MMAP_SIZE>0
+   { "getpagesize",  (sqlite3_syscall_ptr)unixGetpagesize, 0 },
+ #else
+   { "getpagesize",  (sqlite3_syscall_ptr)0,               0 },
+ #endif
++#ifdef __TZD__
++#define osGetpagesize __tzd_fncast(int(*)(void), aSyscall[25].pCurrent)
++#else
+ #define osGetpagesize ((int(*)(void))aSyscall[25].pCurrent)
+-
++#endif
+ #if defined(HAVE_READLINK)
+   { "readlink",     (sqlite3_syscall_ptr)readlink,        0 },
+ #else
+   { "readlink",     (sqlite3_syscall_ptr)0,               0 },
+ #endif
++#ifdef __TZD__
++#define osReadlink __tzd_fncast(ssize_t(*)(const char*,char*,size_t), aSyscall[26].pCurrent)
++#else
+ #define osReadlink ((ssize_t(*)(const char*,char*,size_t))aSyscall[26].pCurrent)
+-
++#endif
+ #if defined(HAVE_LSTAT)
+   { "lstat",         (sqlite3_syscall_ptr)lstat,          0 },
+ #else
+   { "lstat",         (sqlite3_syscall_ptr)0,              0 },
+ #endif
++#ifdef __TZD__
++#define osLstat      __tzd_fncast(int(*)(const char*,struct stat*), aSyscall[27].pCurrent)
++#else
+ #define osLstat      ((int(*)(const char*,struct stat*))aSyscall[27].pCurrent)
+-
++#endif
+ #if defined(__linux__) && defined(SQLITE_ENABLE_BATCH_ATOMIC_WRITE)
+ # ifdef __ANDROID__
+   { "ioctl", (sqlite3_syscall_ptr)(int(*)(int, int, ...))ioctl, 0 },
++#ifdef __TZD__
++#define osIoctl __tzd_fncast(int(*)(int,int,...), aSyscall[28].pCurrent)
++#else
+ #define osIoctl ((int(*)(int,int,...))aSyscall[28].pCurrent)
++#endif
+ # else
+   { "ioctl",         (sqlite3_syscall_ptr)ioctl,          0 },
++#ifdef __TZD__
++#define osIoctl __tzd_fncast(int(*)(int,unsigned long,...), aSyscall[28].pCurrent)
++#else
+ #define osIoctl ((int(*)(int,unsigned long,...))aSyscall[28].pCurrent)
++#endif
+ # endif
+ #else
+   { "ioctl",         (sqlite3_syscall_ptr)0,              0 },
+@@ -49600,12 +49698,17 @@
+   sqlite3_syscall_ptr pDefault; /* Default value */
+ } aSyscall[] = {
+   { "AreFileApisANSI",         (SYSCALL)AreFileApisANSI,         0 },
++#ifdef __TZD__
++#define osAreFileApisANSI __tzd_fncast(BOOL(WINAPI*)(VOID), aSyscall[0].pCurrent)
++#else
+ #define osAreFileApisANSI ((BOOL(WINAPI*)(VOID))aSyscall[0].pCurrent)
+-
++#endif
+   { "CloseHandle",             (SYSCALL)CloseHandle,             0 },
++#ifdef __TZD__
++#define osCloseHandle __tzd_fncast(BOOL(WINAPI*)(HANDLE), aSyscall[1].pCurrent)
++#else
+ #define osCloseHandle ((BOOL(WINAPI*)(HANDLE))aSyscall[1].pCurrent)
+-
+-
++#endif
+   { "CreateFileW",             (SYSCALL)CreateFileW,             0 },
+ #define osCreateFileW ((HANDLE(WINAPI*)(LPCWSTR,DWORD,DWORD, \
+         LPSECURITY_ATTRIBUTES,DWORD,DWORD,HANDLE))aSyscall[2].pCurrent)
+@@ -49628,11 +49731,17 @@
+         DWORD,DWORD,DWORD,LPCWSTR))aSyscall[4].pCurrent)
+ 
+   { "DeleteFileW",             (SYSCALL)DeleteFileW,             0 },
++#ifdef __TZD__
++#define osDeleteFileW __tzd_fncast(BOOL(WINAPI*)(LPCWSTR), aSyscall[5].pCurrent)
++#else
+ #define osDeleteFileW ((BOOL(WINAPI*)(LPCWSTR))aSyscall[5].pCurrent)
+-
++#endif
+   { "FlushFileBuffers",        (SYSCALL)FlushFileBuffers,        0 },
++#ifdef __TZD__
++#define osFlushFileBuffers __tzd_fncast(BOOL(WINAPI*)(HANDLE), aSyscall[6].pCurrent)
++#else
+ #define osFlushFileBuffers ((BOOL(WINAPI*)(HANDLE))aSyscall[6].pCurrent)
+-
++#endif
+   { "FormatMessageW",          (SYSCALL)FormatMessageW,          0 },
+ #define osFormatMessageW ((DWORD(WINAPI*)(DWORD,LPCVOID,DWORD,DWORD,LPWSTR, \
+         DWORD,va_list*))aSyscall[7].pCurrent)
+@@ -49643,14 +49752,23 @@
+   { "FreeLibrary",             (SYSCALL)0,                       0 },
+ #endif
+ 
++#ifdef __TZD__
++#define osFreeLibrary __tzd_fncast(BOOL(WINAPI*)(HMODULE), aSyscall[8].pCurrent)
++#else
+ #define osFreeLibrary ((BOOL(WINAPI*)(HMODULE))aSyscall[8].pCurrent)
+-
++#endif
+   { "GetCurrentProcessId",     (SYSCALL)GetCurrentProcessId,     0 },
++#ifdef __TZD__
++#define osGetCurrentProcessId __tzd_fncast(DWORD(WINAPI*)(VOID), aSyscall[9].pCurrent)
++#else
+ #define osGetCurrentProcessId ((DWORD(WINAPI*)(VOID))aSyscall[9].pCurrent)
+-
++#endif
+   { "GetFileAttributesW",      (SYSCALL)GetFileAttributesW,      0 },
++#ifdef __TZD__
++#define osGetFileAttributesW __tzd_fncast(DWORD(WINAPI*)(LPCWSTR), aSyscall[10].pCurrent)
++#else
+ #define osGetFileAttributesW ((DWORD(WINAPI*)(LPCWSTR))aSyscall[10].pCurrent)
+-
++#endif
+   { "GetFileAttributesExW",    (SYSCALL)GetFileAttributesExW,    0 },
+ #define osGetFileAttributesExW ((BOOL(WINAPI*)(LPCWSTR,GET_FILEEX_INFO_LEVELS, \
+         LPVOID))aSyscall[11].pCurrent)
+@@ -49664,8 +49782,11 @@
+         LPWSTR*))aSyscall[13].pCurrent)
+ 
+   { "GetLastError",            (SYSCALL)GetLastError,            0 },
++#ifdef __TZD__
++#define osGetLastError __tzd_fncast(DWORD(WINAPI*)(VOID), aSyscall[14].pCurrent)
++#else
+ #define osGetLastError ((DWORD(WINAPI*)(VOID))aSyscall[14].pCurrent)
+-
++#endif
+ #if !defined(SQLITE_OMIT_LOAD_EXTENSION) && !defined(SQLITE_UWP)
+   { "GetProcAddressA",         (SYSCALL)GetProcAddress,          0 },
+ #else
+@@ -49675,8 +49796,11 @@
+         LPCSTR))aSyscall[15].pCurrent)
+ 
+   { "GetSystemInfo",           (SYSCALL)GetSystemInfo,           0 },
++#ifdef __TZD__
++#define osGetSystemInfo __tzd_fncast(VOID(WINAPI*)(LPSYSTEM_INFO), aSyscall[16].pCurrent)
++#else
+ #define osGetSystemInfo ((VOID(WINAPI*)(LPSYSTEM_INFO))aSyscall[16].pCurrent)
+-
++#endif
+   { "GetSystemTimeAsFileTime", (SYSCALL)GetSystemTimeAsFileTime, 0 },
+ #define osGetSystemTimeAsFileTime ((VOID(WINAPI*)( \
+         LPFILETIME))aSyscall[17].pCurrent)
+@@ -49686,11 +49810,17 @@
+ #else
+   { "GetTempPathW",            (SYSCALL)GetTempPathW,            0 },
+ #endif
++#ifdef __TZD__
++#define osGetTempPathW __tzd_fncast(DWORD(WINAPI*)(DWORD,LPWSTR), aSyscall[18].pCurrent)
++#else
+ #define osGetTempPathW ((DWORD(WINAPI*)(DWORD,LPWSTR))aSyscall[18].pCurrent)
+-
++#endif
+   { "GetTickCount64",          (SYSCALL)GetTickCount64,          0 },
++#ifdef __TZD__
++#define osGetTickCount64 __tzd_fncast(ULONGLONG(WINAPI*)(VOID), aSyscall[19].pCurrent)
++#else
+ #define osGetTickCount64 ((ULONGLONG(WINAPI*)(VOID))aSyscall[19].pCurrent)
+-
++#endif
+ #ifdef SQLITE_UWP
+   { "HeapAlloc",               (SYSCALL)0,                       0 },
+ #else
+@@ -49712,15 +49842,21 @@
+ #else
+   { "HeapDestroy",             (SYSCALL)HeapDestroy,             0 },
+ #endif
++#ifdef __TZD__
++#define osHeapDestroy __tzd_fncast(BOOL(WINAPI*)(HANDLE), aSyscall[22].pCurrent)
++#else
+ #define osHeapDestroy ((BOOL(WINAPI*)(HANDLE))aSyscall[22].pCurrent)
+-
++#endif
+ #ifdef SQLITE_UWP
+   { "HeapFree",                (SYSCALL)0,                       0 },
+ #else
+   { "HeapFree",                (SYSCALL)HeapFree,                0 },
+ #endif
++#ifdef __TZD__
++#define osHeapFree __tzd_fncast(BOOL(WINAPI*)(HANDLE,DWORD,LPVOID), aSyscall[23].pCurrent)
++#else
+ #define osHeapFree ((BOOL(WINAPI*)(HANDLE,DWORD,LPVOID))aSyscall[23].pCurrent)
+-
++#endif
+ #ifdef SQLITE_UWP
+   { "HeapReAlloc",             (SYSCALL)0,                       0 },
+ #else
+@@ -49750,19 +49886,27 @@
+ #else
+   { "HeapCompact",             (SYSCALL)HeapCompact,             0 },
+ #endif
++#ifdef __TZD__
++#define osHeapCompact __tzd_fncast(UINT(WINAPI*)(HANDLE,DWORD), aSyscall[27].pCurrent)
++#else
+ #define osHeapCompact ((UINT(WINAPI*)(HANDLE,DWORD))aSyscall[27].pCurrent)
+-
+-
++#endif
+ #if !defined(SQLITE_OMIT_LOAD_EXTENSION) && !defined(SQLITE_UWP)
+   { "LoadLibraryW",            (SYSCALL)LoadLibraryW,            0 },
+ #else
+   { "LoadLibraryW",            (SYSCALL)0,                       0 },
+ #endif
++#ifdef __TZD__
++#define osLoadLibraryW __tzd_fncast(HMODULE(WINAPI*)(LPCWSTR), aSyscall[28].pCurrent)
++#else
+ #define osLoadLibraryW ((HMODULE(WINAPI*)(LPCWSTR))aSyscall[28].pCurrent)
+-
++#endif
+   { "LocalFree",               (SYSCALL)LocalFree,               0 },
++#ifdef __TZD__
++#define osLocalFree __tzd_fncast(HLOCAL(WINAPI*)(HLOCAL), aSyscall[29].pCurrent)
++#else
+ #define osLocalFree ((HLOCAL(WINAPI*)(HLOCAL))aSyscall[29].pCurrent)
+-
++#endif
+   { "LockFileEx",              (SYSCALL)LockFileEx,              0 },
+ #define osLockFileEx ((BOOL(WINAPI*)(HANDLE,DWORD,DWORD,DWORD,DWORD, \
+         LPOVERLAPPED))aSyscall[30].pCurrent)
+@@ -49798,15 +49942,21 @@
+         LPOVERLAPPED))aSyscall[35].pCurrent)
+ 
+   { "SetEndOfFile",            (SYSCALL)SetEndOfFile,            0 },
++#ifdef __TZD__
++#define osSetEndOfFile __tzd_fncast(BOOL(WINAPI*)(HANDLE), aSyscall[36].pCurrent)
++#else
+ #define osSetEndOfFile ((BOOL(WINAPI*)(HANDLE))aSyscall[36].pCurrent)
+-
++#endif
+   { "SetFilePointerEx",        (SYSCALL)SetFilePointerEx,        0 },
+ #define osSetFilePointerEx ((BOOL(WINAPI*)(HANDLE,LARGE_INTEGER,\
+         PLARGE_INTEGER,DWORD))aSyscall[37].pCurrent)
+ 
+   { "Sleep",                   (SYSCALL)Sleep,                   0 },
++#ifdef __TZD__
++#define osSleep __tzd_fncast(VOID(WINAPI*)(DWORD), aSyscall[38].pCurrent)
++#else
+ #define osSleep ((VOID(WINAPI*)(DWORD))aSyscall[38].pCurrent)
+-
++#endif
+   { "UnlockFileEx",            (SYSCALL)UnlockFileEx,            0 },
+ #define osUnlockFileEx ((BOOL(WINAPI*)(HANDLE,DWORD,DWORD,DWORD, \
+         LPOVERLAPPED))aSyscall[39].pCurrent)
+@@ -49816,8 +49966,11 @@
+ #else
+   { "UnmapViewOfFile",         (SYSCALL)0,                       0 },
+ #endif
++#ifdef __TZD__
++#define osUnmapViewOfFile __tzd_fncast(BOOL(WINAPI*)(LPCVOID), aSyscall[40].pCurrent)
++#else
+ #define osUnmapViewOfFile ((BOOL(WINAPI*)(LPCVOID))aSyscall[40].pCurrent)
+-
++#endif
+   { "WideCharToMultiByte",     (SYSCALL)WideCharToMultiByte,     0 },
+ #define osWideCharToMultiByte ((int(WINAPI*)(UINT,DWORD,LPCWSTR,int,LPSTR,int, \
+         LPCSTR,LPBOOL))aSyscall[41].pCurrent)
+@@ -49835,11 +49988,17 @@
+         BOOL))aSyscall[44].pCurrent)
+ 
+   { "OutputDebugStringA",      (SYSCALL)OutputDebugStringA,      0 },
++#ifdef __TZD__
++#define osOutputDebugStringA __tzd_fncast(VOID(WINAPI*)(LPCSTR), aSyscall[45].pCurrent)
++#else
+ #define osOutputDebugStringA ((VOID(WINAPI*)(LPCSTR))aSyscall[45].pCurrent)
+-
++#endif
+   { "GetProcessHeap",          (SYSCALL)GetProcessHeap,          0 },
++#ifdef __TZD__
++#define osGetProcessHeap __tzd_fncast(HANDLE(WINAPI*)(VOID), aSyscall[46].pCurrent)
++#else
+ #define osGetProcessHeap ((HANDLE(WINAPI*)(VOID))aSyscall[46].pCurrent)
+-
++#endif
+ /*
+ ** NOTE: On some sub-platforms, the InterlockedCompareExchange "function"
+ **       is really just a macro that uses a compiler intrinsic (e.g. x64).
+@@ -49859,8 +50018,11 @@
+ #else
+   { "UuidCreate",               (SYSCALL)0,                      0 },
+ #endif
++#ifdef __TZD__
++#define osUuidCreate __tzd_fncast(RPC_STATUS(RPC_ENTRY*)(UUID*), aSyscall[48].pCurrent)
++#else
+ #define osUuidCreate ((RPC_STATUS(RPC_ENTRY*)(UUID*))aSyscall[48].pCurrent)
+-
++#endif
+ #if SQLITE_WIN32_USE_UUID
+   { "UuidCreateSequential",     (SYSCALL)UuidCreateSequential,   0 },
+ #else
+@@ -49890,36 +50052,51 @@
+ #else
+   { "CancelIo",                 (SYSCALL)0,                      0 },
+ #endif
++#ifdef __TZD__
++#define osCancelIo __tzd_fncast(BOOL(WINAPI*)(HANDLE), aSyscall[52].pCurrent)
++#else
+ #define osCancelIo ((BOOL(WINAPI*)(HANDLE))aSyscall[52].pCurrent)
+-
++#endif
+ #ifndef _WIN32
+   { "getenv",                   (SYSCALL)getenv,                 0 },
+ #else
+   { "getenv",                   (SYSCALL)0,                      0 },
+ #endif
++#ifdef __TZD__
++#define osGetenv __tzd_fncast(const char *(*)(const char *), aSyscall[53].pCurrent)
++#else
+ #define osGetenv ((const char *(*)(const char *))aSyscall[53].pCurrent)
+-
++#endif
+ #ifndef _WIN32
+   { "getcwd",                   (SYSCALL)getcwd,                 0 },
+ #else
+   { "getcwd",                   (SYSCALL)0,                      0 },
+ #endif
++#ifdef __TZD__
++#define osGetcwd __tzd_fncast(char*(*)(char*,size_t), aSyscall[54].pCurrent)
++#else
+ #define osGetcwd ((char*(*)(char*,size_t))aSyscall[54].pCurrent)
+-
++#endif
+ #ifndef _WIN32
+   { "readlink",                 (SYSCALL)readlink,               0 },
+ #else
+   { "readlink",                 (SYSCALL)0,                      0 },
+ #endif
++#ifdef __TZD__
++#define osReadlink __tzd_fncast(ssize_t(*)(const char*,char*,size_t), aSyscall[55].pCurrent)
++#else
+ #define osReadlink ((ssize_t(*)(const char*,char*,size_t))aSyscall[55].pCurrent)
+-
++#endif
+ #ifndef _WIN32
+   { "lstat",                    (SYSCALL)lstat,                  0 },
+ #else
+   { "lstat",                    (SYSCALL)0,                      0 },
+ #endif
++#ifdef __TZD__
++#define osLstat __tzd_fncast(int(*)(const char*,struct stat*), aSyscall[56].pCurrent)
++#else
+ #define osLstat ((int(*)(const char*,struct stat*))aSyscall[56].pCurrent)
+-
++#endif
+ #ifndef _WIN32
+   { "__errno",                  (SYSCALL)__errno,                0 },
+ #else
+@@ -49936,8 +50113,11 @@
+     const void *, void *, size_t))aSyscall[58].pCurrent)
+ 
+   { "GetDriveTypeW",            (SYSCALL)GetDriveTypeW,          0 },
++#ifdef __TZD__
++#define osGetDriveTypeW __tzd_fncast(UINT(WINAPI*)(LPCWSTR), aSyscall[59].pCurrent)
++#else
+ #define osGetDriveTypeW ((UINT(WINAPI*)(LPCWSTR))aSyscall[59].pCurrent)
+-
++#endif
+ }; /* End of the overrideable system calls */
+ 
+ /*
+@@ -144635,7 +144839,11 @@
+       xInit = 0;
+       go = 0;
+     }else{
++#ifdef __TZD__
++      xInit = __tzd_fncast(sqlite3_loadext_entry, wsdAutoext.aExt[i]);
++#else
+       xInit = (sqlite3_loadext_entry)wsdAutoext.aExt[i];
++#endif
+     }
+     sqlite3_mutex_leave(mutex);
+     zErrmsg = 0;

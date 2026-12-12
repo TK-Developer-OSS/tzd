@@ -49,11 +49,11 @@ As a next step I want to bring in hardware support.  As the first one, Intel MPX
 
 ## Who may write
 
-> Status: partly implemented (user space, variables with static storage; 2026-11-28). Kernel mode and heap memory are still under design.
+> Status: partly implemented (user space; variables with static storage and struct members; 2026-12-10). Kernel mode and heap memory are still under design.
 
 TzD's other checks all ask whether a pointer may touch the memory (out of bounds, use after free, uninitialized). Some vulnerabilities write in-bounds, live, initialized memory from code that is not its rightful writer (for example CVE-2026-31431, "Copy Fail"); that is outside those checks. C source does not record who may write a piece of memory, so the compiler cannot guess it. A few annotations state it and the compiler enforces it.
 
-- **Syntax** (implemented): annotations are comments, `// @tzd key=value ...`, right before the declaration they apply to. Other compilers see plain comments. Annotations only add checks; an annotation with nothing to apply to, or an unknown key, is a compile error.
+- **Syntax** (implemented): annotations are comments, `// @tzd key=value ...`, right before the declaration they apply to. Other compilers see plain comments. Annotations add checks, with one exception: `reach=` (below) lets named functions go past a member, up to a stated limit. An annotation with nothing to apply to, or an unknown key, is a compile error.
 - **Write groups** (implemented in user space): the declaration of the shared memory names its group and its writers.
 
   ```c
@@ -61,7 +61,47 @@ TzD's other checks all ask whether a pointer may touch the memory (out of bounds
   static struct page cached;
   ```
 
-  Pointers to it are passed and read as in plain C. A store through a pointer by a function that is not listed stops the program, also when the function is reached through a pointer handed out long before; a library function such as memcpy writes with its caller's permission and is checked with the caller's name. A store that names the variable in a function that is not listed is a compile error. Memory without a group is not affected.
+  Pointers to it are passed and read as in plain C. A store through a pointer by a function that the group does not name stops the program, also when the function is reached through a pointer handed out long before. A store that names the variable in such a function is a compile error. Memory without a group is not affected.
+  A group has one list in the whole program. Inside a translation unit a second, different list is a compile error; across units the lists are compared when the program is linked (the output is not kept on a mismatch) and again when it starts. An annotation of the group names the list; another annotation of the same group names the same list or leaves it out and shares it, wherever it stands in the unit. A group with no list has no writers.
+- **Names** (implemented in user space): what a list holds are names (letters, digits, `_`, `-`), unique in the program. A function has its own name, and it can be given group names:
+
+  ```c
+  // @tzd group=filecache writer=cache-io
+  static struct page cached;
+
+  // @tzd group=cache-io
+  static void fill(struct page *p) { ... }
+  ```
+
+  `// @tzd function=fill group=cache-io` gives the name from elsewhere (a header given with `-include`). A function given the group's own name (`// @tzd group=filecache` on the function) is a writer of it. An alias of a function is one more name of it. Two functions with the same own name cannot both be meant by a list: a listed name that belongs to two functions, or a group name that is also the own name of a function that was not given it, is an error at compile time, at link time and at start-up; such functions are given group names. At run time nothing compares the text of a name: a name is the address of its one copy in the program, a function is its address.
+- **Permission for one call** (`onetime=`, implemented in user space): general functions (`memcpy`, `strlen`, a formatting function, a function that frees) are not writers of anything, but a writer calls them to do its work.
+
+  ```c
+  // @tzd group=filecache writer=cache_fill onetime=memcpy,checksum
+  ```
+
+  A `onetime` function holds the group only while it runs in a call made by a function that holds it: a writer, or another `onetime` function in such a call. The permission is for that call and for that function. A function it calls needs its own entry, level by level, and a function that is not named, in between, ends the chain. When the call returns nothing is left: the function cannot keep the permission for later, and a call from anywhere else does not have it. No library function acts for its caller on its own; the stop message names the function, the chain of calls it came by, and the group's lists. In libd, the functions that do the work of a public function carry its name (`onetime=strcat` covers the `strcpy` and `strlen` inside it); they are written down in libd's sources (`libd/gen-names.py`).
+- **Member reach** (implemented in user space): the address of a struct member has the member's bounds. Existing C code sometimes goes past a member on purpose (clearing from one member to the end of the struct, a tail array allocated larger than declared). TzD treats that as a compromise: the member's annotation names the group, and so the functions, in which the address may reach further, and how far.
+
+  ```c
+  struct ctx {
+      int wbuf[4];
+      // @tzd group=hashctx writer=ctx_begin,ctx_end reach=through:hash
+      long total[2];
+      long hash[4];
+  };
+  ```
+
+  `reach=` is `end` (to the end of the one struct), `through:MEMBER` (to the end of a later member), `bytes:N`, or `alloc` (to the end of the memory the struct was reached with, for tail arrays). The pointer itself always has the member's own bounds; the reach belongs to the member, not to the pointer. When a function that holds the group forms the address, the run time notes that this member is open, how far, and for which group. An access past the member is then let through only when the function doing it holds the group (a writer, or a `onetime` function in a call from a holder: `onetime=memset`), wherever the pointer went in between; anywhere else it stops as an out-of-bounds access, and the message names the function and the group. The note ends with the memory (scope exit, `free`). The number of members open at one time has a limit (163840; `tzd --reach-limit=N` when linking); past it the program stops. Code that goes back from the member to the object around it writes a cast, `(struct derived *) base` or `(char *) p - offsetof (...)`: in a function that holds the group, such a cast gives the bounds of the pointer the member's address was formed from, and what the function passes on from there is the object's pointer again. Each address formed with a reach gives a compile warning (`tzd: compromise`), a note under `-w`. For source that is compiled as it is, the same annotation is written elsewhere (for example in a header given with `-include`) and names its member: `// @tzd member=ctx.total group=hashctx writer=ctx_begin,ctx_end reach=through:hash` (`member=TYPE.F1.F2` goes through unnamed types, `member=FUNCTION:VARIABLE.F` names a local variable of an unnamed type). Kernel mode and the MPX option still widen the pointer at compile time, in the writers (`onetime=` is not available there yet).
+- **Finding the functions before the program runs** (implemented in user space, 2026-12-10): a function that reaches past a member must be named by the member's group, and a missing name stops the program only on the path that goes there. So `tzd` searches the whole program when it links it. Every function compiled by cc1tzd records where its pointers come from and where they go: arguments, results, struct members, globals, locals, variable arguments, function pointers (section `.tzd_flow`, not loaded). `bin/tzd-flow` joins the records and follows the address of every member with a declared reach. It lists each function that may reach past the member and is not named by the group: one with a bounds check on a pointer made from the address by arithmetic, or on the address itself for more bytes than the member has. A function that only reads or writes inside the member is not listed:
+
+  ```
+  tzd-flow: group names: put_at (b.c:6) may reach past a member and is not named by the group
+  ```
+
+  `tzd-flow --why PROGRAM` prints one way the pointer gets there, and `--with=GROUP:writer=NAME` or `--with=GROUP:onetime=NAME` shows the list as it would be with a name added. A `onetime=` function that no holder of the group calls is listed too, because the permission does not get to it: the callers on the way must be named as well.
+
+  Where the search cannot follow the pointer, the link fails: the pointer is passed to a function that cc1tzd did not compile, or to a call through a function pointer for which no function is found. Naming the function in the group (`writer=` or `onetime=`) states that it is meant, and the link goes through (`TZD_FLOW=list` only lists such places; `TZD_FLOW=off`: no search). A hand-written function of the runtime says what it does with its pointers in the same records (`TZD_FLOW(...)` in `d/pointer.h`). The list errs on the wide side: members are told apart by struct and member name, not by object, and memory reached through more than three pointers is one place, so a listed function may in fact never get the pointer. The check at run time is unchanged.
 - **Kernel mode** (decided, not implemented): kernel mode is the strict mode for code with the freedom of bare metal. Handing memory to another part of the kernel needs a group annotation, and a missing one is a build error; an address whose group is unclear belongs to the local group of the code that declared it, and passing it out of that scope is an error. Code that uses real addresses (an integer made a pointer) compiles only in kernel mode.
 - **Scope**: TzD closes the holes that C itself leaves open (bounds, lifetime, initialization, type confusion, the writer of shared memory, real addresses). Logic bugs, such as a wrong permission check, are outside it for now.
 - **CVE-2026-31431 ("Copy Fail")**, status 2026-11-28: a protection aimed at countering it, write groups, has been implemented experimentally; it stops the same shape in user space (a shared cache handed out by reference and changed in place by a function that is not its writer). It is not verified against this CVE in the TzD-built kernel. That needs kernel-mode write groups on page-cache pages: the group kept per physical page, checks at calls into assembly, and a complete list of the page cache's writers. With them it is expected to stop, at the store by code that is not a page-cache writer, however the page reached it. The budget does not yet cover the cost of getting there; until then the TzD-built kernel does not stop it.

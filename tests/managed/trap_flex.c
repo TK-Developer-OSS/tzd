@@ -1,6 +1,7 @@
 #include <stdio.h>
 
 /* The trailing-array idiom is still bounded by the allocation.  */
+// @tzd member=blk.data group=g writer=main reach=alloc
 struct blk {
     int n;
     char data[1];

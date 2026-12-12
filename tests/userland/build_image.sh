@@ -13,16 +13,30 @@
 # init runs /etc/rc.  Logins: root with TZD_ROOT_PW (default "tzd"; the
 # guest's ports are forwarded on 127.0.0.1 only).
 #   tests/userland/build_image.sh      -> work/linux/poc/initramfs.cpio.gz
+# TZD_LIBC=libd: the scratch system (task #83) -- every program on libd
+# (musl compiled by cc1tzd), no glibc: init, sh, oob, busybox, coreutils,
+# bash, OpenSSH (ML-KEM and curve25519) and the OpenSSL TLS tests
+# (/usr/bin/tls_test, /usr/bin/tls_mt_test); sshd only (no telnetd/ftpd).
+#   TZD_LIBC=libd tests/userland/build_image.sh -> work/linux/poc-libd/...
 set -e
 STACK=${TZD_STACK:-modern}
 T=$(cd "$(dirname "$0")" && pwd); R=$T/../..
 W=$R/work/linux; O=$W/poc; G=$R/work/build-c/gcc
+LIBD=0; MODE=--host
+if [ "${TZD_LIBC:-}" = libd ]; then
+  LIBD=1; MODE=--libd; O=$W/poc-libd
+  [ "$STACK" = modern ] || { echo "TZD_LIBC=libd: the modern stack only"; exit 1; }
+fi
 mkdir -p "$O"
 for f in init sh oob; do
-  "$R/bin/tzd" --host -O2 -static -o "$O/$f" "$T/$f.c" 2>"$O/$f.log" ||
+  "$R/bin/tzd" $MODE -O2 -static -o "$O/$f" "$T/$f.c" 2>"$O/$f.log" ||
     { cat "$O/$f.log"; exit 1; }
 done
 BB=$R/work/busybox/build/busybox
+if [ $LIBD = 1 ]; then
+  BB=$R/work/busybox/build-libd/busybox
+  [ -x "$BB" ] || BB_LIBC=libd bash "$T/build_busybox.sh" >/dev/null || { echo "busybox build failed"; exit 1; }
+fi
 [ -x "$BB" ] || bash "$T/build_busybox.sh" >/dev/null || { echo "busybox build failed"; exit 1; }
 
 if [ "$STACK" = retro ]; then
@@ -51,6 +65,7 @@ done
 # #71) in /usr/bin, stripped; /usr/bin comes before /bin in the login PATH,
 # so they are found before busybox's.  ginstall is `install`.
 CU=$R/work/coreutils/tzd/src
+[ $LIBD = 1 ] && CU=$R/work/coreutils/tzd-libd/src
 if [ -x "$CU/ls" ]; then
   for f in "$CU"/*; do
     [ -f "$f" ] && [ -x "$f" ] || continue
@@ -61,6 +76,7 @@ if [ -x "$CU/ls" ]; then
 fi
 RSH=/bin/sh
 BASH_TZD=${BASH_TZD:-$R/work/bash/tzd/bash}
+[ $LIBD = 1 ] && BASH_TZD=$R/work/bash/tzd-libd/bash
 if [ -x "$BASH_TZD" ]; then
   # GNU bash 5.3 compiled by TzD (tests/bash/build_tzd.sh, task #70) is
   # root's login shell; /bin/sh stays the small TzD shell used by init.
@@ -89,6 +105,7 @@ chmod 1777 "$I/tmp"
 RC_WEB=""
 RC_SSH=""
 SB=$R/work/openssh/tzd/static
+[ $LIBD = 1 ] && SB=$R/work/openssh/tzd-libd
 if [ "$STACK" = modern ] && [ -x "$SB/sshd" ]; then
   # OpenSSH 10.2p1 compiled by TzD (tests/openssh/build_tzd.sh, task #59),
   # static.  The host key and a login key live in work/linux/poc/ssh (made
@@ -128,12 +145,16 @@ PubkeyAuthentication yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 AuthorizedKeysFile /etc/ssh/authorized_keys/%u
-KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org
+@KEX@
 SshdSessionPath /usr/libexec/sshd-session
 SshdAuthPath /usr/libexec/sshd-auth
 Subsystem sftp /usr/libexec/sftp-server
 LogLevel VERBOSE
 CONF
+  # glibc build: curve25519 only (libcrux's ML-KEM did not run there,
+  # task #63); libd: OpenSSH's default (mlkem768x25519 first).
+  if [ $LIBD = 1 ]; then sed -i '/^@KEX@$/d' "$I/etc/ssh/sshd_config"
+  else sed -i 's/^@KEX@$/KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org/' "$I/etc/ssh/sshd_config"; fi
   RC_SSH=$'echo TZD-RC: sshd\n/usr/sbin/sshd -f /etc/ssh/sshd_config -E /var/log/sshd.log'
 fi
 if [ "$STACK" = retro ]; then
@@ -183,13 +204,28 @@ ip addr show eth0
 RC
 [ -n "$RC_WEB" ] && printf '%s\n' "$RC_WEB"
 [ -n "$RC_SSH" ] && printf '%s\n' "$RC_SSH"
-cat <<'RC'
+[ $LIBD = 0 ] && cat <<'RC'
 echo TZD-RC: telnetd ftpd
 telnetd
 tcpsvd -E 0.0.0.0 21 ftpd -w / &
-echo TZD-NET-READY
 RC
+echo 'echo TZD-NET-READY'
+
 } >"$I/etc/rc"
 
+if [ $LIBD = 1 ]; then
+  # The OpenSSL TLS tests (tests/openssl/run_tls.sh, OSSL_LIBC=libd):
+  # a handshake in memory, and 4 threads pairs over socketpairs.
+  TL=$R/work/openssl/tzd-libd/tls
+  for t in tls tls_mt; do
+    [ -x "$TL/$t" ] && { cp "$TL/$t" "$I/usr/bin/${t}_test"; strip "$I/usr/bin/${t}_test"; }
+  done
+  printf '\nTzD Linux (libd): every program here is compiled by TzD, on libd; no glibc.\n\n' >"$I/etc/motd"
+  # Static Managed C binaries carry their debug info (OpenSSH's are 40 MB
+  # each); the image gets stripped copies.
+  find "$I" -type f | while read -r f; do
+    file -b "$f" | grep -q '^ELF 64-bit' && strip "$f"
+  done
+fi
 (cd "$I" && find . | cpio -o -H newc -R 0:0 2>/dev/null | gzip -9) >"$O/initramfs.cpio.gz"
 echo "image ($STACK): $O/initramfs.cpio.gz"

@@ -1,0 +1,21 @@
+# An optional function comes back from apr_dynamic_fn_retrieve() as the
+# generic apr_opt_fn_t *.  Under TzD the cast back to the real type goes
+# through __tzd_fncast, which checks at run time that the function
+# registered under that name has that type (task #91).  GCC builds are
+# unchanged.
+--- a/include/apr_optional.h
++++ b/include/apr_optional.h
+@@ -81,8 +81,13 @@
+  * Retrieve an optional function. Returns NULL if the function is not present.
+  * @param name The name of the function
+  */
++#ifdef __TZD__
++#define APR_RETRIEVE_OPTIONAL_FN(name) \
++	__tzd_fncast(APR_OPTIONAL_FN_TYPE(name) *, apr_dynamic_fn_retrieve(#name))
++#else
+ #define APR_RETRIEVE_OPTIONAL_FN(name) \
+ 	(APR_OPTIONAL_FN_TYPE(name) *)apr_dynamic_fn_retrieve(#name)
++#endif
+ 
+ /** @} */
+ #ifdef __cplusplus

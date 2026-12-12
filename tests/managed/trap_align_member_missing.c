@@ -1,5 +1,6 @@
 /* Without #pragma tzd align_member: the saved copy lands at offset 28,
    not a slot, so the restored pointer has no bounds and its load traps.  */
+// @tzd member=SAVED_VAR.desired_setting group=g writer=main reach=alloc
 #include <stdlib.h>
 #include <string.h>
 typedef struct {

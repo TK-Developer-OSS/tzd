@@ -1321,6 +1321,16 @@ c_common_init (void)
 				TZD_PRAGMA_REFUSE_CALL, false, false);
   cpp_register_deferred_pragma (parse_in, "tzd", "managed_override",
 				TZD_PRAGMA_MANAGED_OVERRIDE, false, false);
+  cpp_register_deferred_pragma (parse_in, "tzd", "libd",
+				TZD_PRAGMA_LIBD, false, false);
+  cpp_register_deferred_pragma (parse_in, "tzd", "arg_block",
+				TZD_PRAGMA_ARG_BLOCK, false, false);
+  cpp_register_deferred_pragma (parse_in, "tzd", "integer_in_pointer",
+				TZD_PRAGMA_INTEGER_IN_POINTER, false, false);
+  cpp_register_deferred_pragma (parse_in, "tzd", "pointer_via_integer",
+				TZD_PRAGMA_POINTER_VIA_INTEGER, false, false);
+  cpp_register_deferred_pragma (parse_in, "tzd", "member_reach",
+				TZD_PRAGMA_MEMBER_REACH, false, false);
   /* C23 (-std=gnu23, task #71: coreutils 9.11 is written for it) makes
      bool, true, false, alignof, alignas, static_assert and typeof
      keywords; the lexer knows the C17 spellings, so they are macros.

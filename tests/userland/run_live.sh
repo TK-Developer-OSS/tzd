@@ -17,11 +17,15 @@
 # test server (tests/mysql/server.sh), 10.0.2.2:13306 from the guest.
 # Env: KVM=0 CPU=<model> BOOT_WAIT=<seconds> (QEMU's software emulation of
 # another processor, e.g. CPU=max for MPX: tests/mpx/run_tcg.sh; slow),
+# LIBC=libd: the scratch system (task #83, TZD_LIBC=libd build_image.sh,
+# work/linux/poc-libd; ssh only, no MySQL),
 # KERNEL, MEM (MiB, 2048: TK 2026-11-16, the 512 MB bounds-table pool
 # is in the kernel image and sshd sessions are large under libc2d), KVM=0.
 set -u
 T=$(cd "$(dirname "$0")" && pwd); R=$T/../..
-W=$R/work/linux; O=$W/poc; V=$O/live
+W=$R/work/linux; O=$W/poc; LIBD=0
+[ "${LIBC:-}" = libd ] && { LIBD=1; O=$W/poc-libd; }
+V=$O/live
 K=${KERNEL:-$W/build-tzdk/arch/x86/boot/bzImage}
 SER=$V/serial.sock; MON=$V/monitor.sock; PID=$V/qemu.pid; LOG=$V/console.log
 running() { [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; }
@@ -31,8 +35,11 @@ case ${1:-} in
 start)
   running && { echo "already running (pid $(cat "$PID"))"; exit 0; }
   [ -f "$K" ] || { echo "no kernel: run tests/kernel/build_tzd.sh"; exit 1; }
-  bash "$T/build_image.sh" || exit 1
-  bash "$R/tests/mysql/server.sh" start >/dev/null || { echo "mysql start failed"; exit 1; }
+  if [ $LIBD = 1 ]; then TZD_LIBC=libd bash "$T/build_image.sh" || exit 1
+  else
+    bash "$T/build_image.sh" || exit 1
+    bash "$R/tests/mysql/server.sh" start >/dev/null || { echo "mysql start failed"; exit 1; }
+  fi
   mkdir -p "$V"; rm -f "$SER" "$MON"
   Q=(qemu-system-x86_64 -m "${MEM:-2048}" -smp "${NCPUS:-2}" -display none -no-reboot
      -kernel "$K" -initrd "$O/initramfs.cpio.gz" -append "console=ttyS0 panic=-1 nokaslr"
@@ -52,7 +59,7 @@ stop)
   send exit; sleep 3
   running && echo quit | socat -t 1 - UNIX-CONNECT:"$MON" >/dev/null
   sleep 1; running && kill "$(cat "$PID")"
-  bash "$R/tests/mysql/server.sh" stop
+  [ $LIBD = 1 ] || bash "$R/tests/mysql/server.sh" stop
   echo stopped ;;
 status)
   if running; then echo "running (pid $(cat "$PID"))"; else echo "not running"; fi ;;

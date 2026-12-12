@@ -1,0 +1,39 @@
+# The kernel symbols kc2d.c may use (tests/kernel/build_tzd.sh checks
+# the undefined symbols of kc2d.o against this list and native.list).
+#
+# kc2d.c is compiled by plain GCC; the kernel is compiled by cc1tzd,
+# where a pointer parameter is a record (address, base, size).  A call
+# from kc2d to a kernel function that takes or returns a pointer hands
+# over a bare address where a record is expected.  So kc2d uses only:
+# data, functions written in assembly (native.list), and the functions
+# named here.  The compiler can add a call on its own (a loop that
+# counts to a zero byte became a call of strlen), so the list is
+# checked on the object, not on the source.
+
+# data
+_text
+_end
+__per_cpu_start
+__per_cpu_end
+__per_cpu_load
+boot_cpu_data
+cea_exception_stacks
+max_pfn
+mem_section
+page_offset_base
+pcpu_hot
+phys_base
+slab_caches
+system_state
+vmalloc_base
+vmemmap_base
+
+# marks of the runtime's units compiled by cc1tzd (data)
+tzd_groups_unit_mark
+tzd_selftest_unit_mark
+
+# functions without a pointer in parameters or result
+__virt_addr_valid
+
+# panic: tzd_trap calls it with records it builds itself (tzd_panic)
+panic

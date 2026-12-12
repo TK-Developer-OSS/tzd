@@ -1,0 +1,1094 @@
+#!/usr/bin/env python3
+"""tzd-flow: which functions can a pointer to a member of a group reach?
+(task #124)
+
+  tzd-flow [--strict] [--why] [--all] [--group=G] [--with=G:writer=N1,N2]
+           [--with=G:onetime=N1,N2] [--from=G:F1,F2]
+           PROGRAM|OBJECT|ARCHIVE ...
+  tzd-flow --unsearched PROGRAM|OBJECT|ARCHIVE ...
+
+Every function compiled by cc1tzd says in section .tzd_flow where its
+pointers come from and where they go (gcc-tzd/tzd-pass.cc, "The flow
+record").  This tool joins the records of the whole program and follows
+the address of every member with a declared reach (`// @tzd member=S.M
+group=G ... reach=...`) through arguments, results, struct members,
+globals, locals, variable arguments and function pointers.
+
+A function may reach past the member when it has a bounds check on a
+pointer made from the member's address by arithmetic, or on the address
+itself for more bytes than the member has.  At run time such a function
+must be named by the group (writer= or onetime=), else the program stops
+there.  The tool lists the functions that are not named -- before the
+program runs.  A function that only reads or writes inside the member
+through the address as it was formed is not listed.
+
+Where the search cannot follow the pointer, it says so, and with
+--strict that is an error: the pointer is passed to a function that
+cc1tzd did not compile (and the group does not name it), or to a call
+through a function pointer for which no function is found.  Naming the
+function in the group (writer= or onetime=) states that it is meant.
+
+A onetime= function holds the group only while a function that holds it
+calls it.  A function that onetime= names and that no holder calls is
+listed too: the callers on the way must be named as well.
+
+A writer of a group that casts a member's address to another pointer
+type has the enclosing object's pointer from there on (the run time
+gives it those bounds): the search does not follow that one as the
+member's.
+
+The search errs on the wide side.  Members are told apart by struct and
+member name, not by object; memory reached through more than three
+pointers is one place.
+
+The kernel (cc1tzd in kernel mode, built with TZD_KERNEL_FLOW set in
+the environment; task #144): a group owns memory -- variables, members
+of each object of a struct (`// @tzd variable=`, `// @tzd memory=slab:C
+fields=T.A..B`).  The unit of the groups says which (record g), every
+function says where it stores through a pointer (record w), and the tool
+lists the functions that store into the memory of a group -- directly,
+or through a pointer that was made from its address and handed on, or
+by passing it to memset, memcpy or memmove -- and that the group does
+not name.  Memory that only the run time can tell (the page cache, the
+page tables: no variable, no type) is not searched; the tool says so.
+memcpy, memmove or memset with a pointer to a struct as the destination
+counts as a store into an object of that type, every member (the size
+is not looked at).
+A pointer to a group's memory is not followed through a member that is
+a pointer with no type (void *).  The group states such a member
+(// @tzd kept=TYPE.FIELD group=G); a member it does not state is
+reported as "cannot follow", an error with --strict.  The statement
+changes no check at run time.
+What a function declared with attribute malloc returns is new memory:
+the search does not carry what was released into what is allocated next.
+--from=G:F1,F2 takes what functions F1, F2 return as memory of group G
+(a trial for memory without a variable or a type: the functions that
+give the address of a page's contents).  It counts every page, not only
+the pages of the group.
+
+Exit status: 0; 1 with --strict when the search could not follow.
+--why prints one way the pointer gets to each function listed.
+Without --why, --group or --all, at most 20 functions of a group are
+printed.
+--with=... shows the list as it would be with names added to a group.
+--unsearched lists the functions called that cc1tzd did not compile
+(with the number of calls)."""
+import collections
+import os
+import struct
+import sys
+import time
+
+
+def sections(data, want):
+    """The contents of the sections named in WANT of one ELF64 file."""
+    out = {}
+    if data[:4] != b'\x7fELF' or data[4] != 2 or data[5] != 1:
+        return out
+    shoff, = struct.unpack_from('<Q', data, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', data, 0x3a)
+    if not shoff or not shnum:
+        return out
+    def sh(i):
+        return struct.unpack_from('<IIQQQQIIQQ', data, shoff + i * shentsize)
+    stro = sh(shstrndx)[4]
+    for i in range(shnum):
+        h = sh(i)
+        name = data[stro + h[0]:data.index(b'\0', stro + h[0])].decode('latin-1')
+        if name in want and h[1] != 8:          # not SHT_NOBITS
+            out[name] = out.get(name, b'') + data[h[4]:h[4] + h[5]]
+    return out
+
+
+def members(data):
+    """The files in an ar archive (or the file itself)."""
+    if data[:8] != b'!<arch>\n':
+        yield data
+        return
+    p = 8
+    while p + 60 <= len(data):
+        size = int(data[p + 48:p + 58].decode().strip() or '0')
+        yield data[p + 60:p + 60 + size]
+        p += 60 + size + (size & 1)
+
+
+LOCAL = 'PVCLAB'
+DEPTH = 3       # levels of "read through a pointer" told apart (as cc1tzd)
+
+
+T0 = [time.time()]
+
+
+def tick(what):
+    """TZD_FLOW_TIME=1: the time each step took, on stderr."""
+    if os.environ.get('TZD_FLOW_TIME'):
+        now = time.time()
+        print('tzd-flow: %7.1f s  %s' % (now - T0[0], what),
+              file=sys.stderr, flush=True)
+        T0[0] = now
+
+
+def tstar(tok):
+    """What is read through a pointer from token TOK (cc1tzd's
+    flow_star): X+ is X at another place, the same memory."""
+    if tok[0] in 'FU':
+        return None
+    if tok.endswith('+'):
+        tok = tok[:-1]
+    if tok[0] == '&':
+        return tok[1:]
+    if tok[0] == 'A':
+        return 'L' + tok[1:]
+    return tok if tok.endswith('*' * DEPTH) else tok + '*'
+
+
+def moved(tok):
+    """Token TOK after pointer arithmetic."""
+    return tok if tok[0] in 'FU' or tok.endswith('+') else tok + '+'
+
+
+class Prog:
+    def __init__(self):
+        self.fn = {}            # id -> dict
+        self.edges = {}         # node -> set of nodes
+        self.groups = {}        # group -> (writers, onetime)
+        self.sources = {}       # group -> [(fn, where)]
+        self.gsize = {}         # group -> bytes of its smallest member
+        self.moves = {}         # node -> the node it is after arithmetic
+        self.backs = {}         # node -> [(the node after a cast, function)]
+        self.renew = []         # nodes that got a moved node while following
+        self.alias = {}         # another name of a function -> its id
+        self.mem = {}           # group -> the memory it owns (records g)
+        self.makers = {}        # group -> functions whose result is its memory
+        self.untyped = set()    # members that are pointers with no type
+        self.kept = {}          # group -> the untyped members it states
+
+    def note(self, n):
+        """A moved node comes from the node it was moved from."""
+        if n.endswith('+') and n[:-1] not in self.moves:
+            self.moves[n[:-1]] = n
+            self.renew.append(n[:-1])
+            self.note(n[:-1])
+
+    def edge(self, a, b):
+        if a != b:
+            s = self.edges.setdefault(a, set())
+            if b not in s:
+                s.add(b)
+                self.note(a)
+                self.note(b)
+                return True
+        return False
+
+    def read_flow(self, text):
+        f = None
+        for line in text.split('\n'):
+            w = line.split(' ')
+            if w[0] == 'f' and len(w) >= 6:
+                f = self.fn.setdefault(w[1], dict(
+                    np=int(w[2]), va=w[3] == '1', names=set(), where=w[5],
+                    calls={}, args=[], targets=[], rets=set(), checks={},
+                    into={}, rs=set(), puts={}, writes={}, fresh=False))
+                f['names'].update(w[4].split(','))
+                f.setdefault('name', w[4].split(',')[0])
+                fid = w[1]
+            elif w[0] == 'n' and len(w) == 3:
+                self.alias[w[1]] = w[2]
+            elif w[0] == 'g' and len(w) == 3:
+                self.mem.setdefault(w[1], set()).add(w[2])
+            elif w[0] == 'h' and len(w) == 3:
+                self.kept.setdefault(w[1], set()).add(w[2])
+            elif f is None:
+                continue
+            elif w[0] == 'e' and len(w) == 3:
+                # The value goes there; and what the two point to is the
+                # same memory, at every depth.
+                x, y = w[1], w[2]
+                self.edge(self.q(fid, x), self.q(fid, y))
+                if y[0] in LOCAL:
+                    f['into'].setdefault(y, set()).add(x)
+                for _ in range(DEPTH):
+                    px, py = x, y
+                    x, y = tstar(x), tstar(y)
+                    if not x or not y or x == y or (x, y) == (px, py):
+                        break
+                    self.edge(self.q(fid, x), self.q(fid, y))
+                    self.edge(self.q(fid, y), self.q(fid, x))
+                    if y[0] in LOCAL:
+                        f['into'].setdefault(y, set()).add(x)
+                    if x[0] in LOCAL:
+                        f['into'].setdefault(x, set()).add(y)
+            elif w[0] == 'b' and len(w) == 3:
+                # A cast in a writer: for the groups FID writes, the
+                # result is the enclosing object's pointer.  The memory
+                # is the same.
+                x, y = self.q(fid, w[1]), self.q(fid, w[2])
+                self.note(x)
+                self.backs.setdefault(x, set()).add((y, fid))
+                for sx, sy in self.stars(x, y):
+                    self.edge(sx, sy)
+                    self.edge(sy, sx)
+            elif w[0] == 'u' and len(w) == 2:
+                self.untyped.add(w[1])
+            elif w[0] == 'm':
+                # Declared with attribute malloc: what it returns is new
+                # memory, whatever its body takes from a free list.
+                f['fresh'] = True
+            elif w[0] == 'k' and len(w) >= 3:
+                f['calls'][int(w[1])] = w[3] if w[2] == 'd' else None
+            elif w[0] == 'a' and len(w) == 4:
+                f['args'].append((w[1], int(w[2]), int(w[3])))
+            elif w[0] == 't' and len(w) == 3:
+                f['targets'].append((w[1], int(w[2])))
+            elif w[0] == 'r' and len(w) == 2:
+                f['rets'].add(w[1])
+            elif w[0] == 'c' and len(w) in (3, 4):
+                n = self.q(fid, w[1])
+                self.note(n)
+                f['checks'].setdefault(
+                    n, (w[2], int(w[3]) if len(w) == 4 else None))
+            elif w[0] == 'w' and len(w) == 3:
+                n = self.q(fid, w[1])
+                self.note(n)
+                f['writes'].setdefault(n, w[2])
+            elif w[0] == 's' and len(w) in (3, 4):
+                self.sources.setdefault(w[1], []).append((fid, w[2]))
+                size = int(w[3]) if len(w) == 4 else 0
+                self.gsize[w[1]] = min(self.gsize.get(w[1], size), size)
+
+    @staticmethod
+    def q(fid, tok):
+        """A node: the tokens of one function are its own."""
+        return fid + '|' + tok if tok[0] in LOCAL else tok
+
+    @staticmethod
+    def star(node):
+        """What is read through a pointer from NODE."""
+        fid, bar, tok = node.rpartition('|')
+        tok = tstar(tok)
+        return fid + bar + tok if tok else None
+
+    @staticmethod
+    def stars(a, b):
+        """The pairs (memory reached from A, from B) at every depth."""
+        out = []
+        for _ in range(DEPTH):
+            pa, pb = a, b
+            a, b = Prog.star(a), Prog.star(b)
+            if not a or not b or (a, b) == (pa, pb):
+                break
+            out.append((a, b))
+        return out
+
+    def read(self, path):
+        with open(path, 'rb') as fh:
+            data = fh.read()
+        for m in members(data):
+            s = sections(m, ('.tzd_flow', 'tzd_grps'))
+            if '.tzd_flow' in s:
+                self.read_flow(s['.tzd_flow'].decode('latin-1'))
+            for g in s.get('tzd_grps', b'').split(b'\0'):
+                g = g.decode('latin-1')
+                if ':' in g:
+                    name, _, lists = g.partition(':')
+                    wr, _, ot = lists.partition(';')
+                    self.groups[name] = (set(filter(None, wr.split(','))),
+                                         set(filter(None, ot.split(','))))
+
+    # ---- following ----
+
+    def came(self, fid, start):
+        """Where the values of tokens START of function FID come from, in
+        terms a caller can use: ('P', j, d, m) is its parameter j (d = 0),
+        or the memory reached from it through d pointers; ('V', 0, d, m)
+        the same for its variable arguments; m: after pointer
+        arithmetic.  ('N', node) is a node.  The result of a call inside
+        is what the function called returns, seen through the arguments
+        of that call.  So a function that returns its argument (strchr),
+        or stores it through another argument (strtol), gives each
+        caller its own argument back, not every caller's."""
+        f = self.fn[fid]
+        out, seen = set(), set()
+        work = [(t, False) for t in start]
+        while work:
+            t, m = work.pop()
+            if t is None or (t, m) in seen:
+                continue
+            seen.add((t, m))
+            if t.endswith('+'):
+                work.append((t[:-1], True))
+                continue
+            base = t.rstrip('*')
+            d = len(t) - len(base)
+            if base[0] == 'P':
+                out.add(('P', int(base[1:]), d, m))
+            elif base == 'V':
+                out.add(('V', 0, d, m))
+            elif t[0] == 'C' and d == 0 \
+                    and f['calls'].get(int(t[1:])) in self.fn:
+                k = int(t[1:])
+                h = self.fn[f['calls'][k]]
+                if h['fresh']:
+                    n = self.q(fid, t)
+                    out.add(('N', moved(n) if m else n))
+                for it in () if h['fresh'] else h['rs']:
+                    if it[0] == 'N':
+                        out.add(('N', moved(it[1])) if m else it)
+                    else:
+                        for y in self.site_tokens(f, k, h, it):
+                            work.append((y, m))
+            else:
+                n = self.q(fid, t)
+                out.add(('N', moved(n) if m else n))
+            for y in f['into'].get(t, ()):
+                work.append((y, m))
+        return out
+
+    def site_tokens(self, f, k, h, it):
+        """Item IT of callee H at call K of F, as tokens of F."""
+        out = []
+        for y, kk, j in f['args']:
+            if kk != k:
+                continue
+            if (it[0] == 'P' and j == it[1]) \
+                    or (it[0] == 'V' and j >= h['np']):
+                for _ in range(it[2]):
+                    y = tstar(y) if y else None
+                if y:
+                    out.append(moved(y) if it[3] else y)
+        return out
+
+    def summaries(self):
+        # A function's summary depends on those of the functions it
+        # calls: when one changes, its callers are looked at again.
+        callers = {}
+        for fid, f in self.fn.items():
+            for c in f['calls'].values():
+                if c in self.fn:
+                    callers.setdefault(c, set()).add(fid)
+        work = list(self.fn)
+        queued = set(work)
+        while work:
+            fid = work.pop()
+            queued.discard(fid)
+            f = self.fn[fid]
+            again = False
+            rs = self.came(fid, f['rets'])
+            if rs != f['rs']:
+                f['rs'] = rs
+                again = True
+            # What the function puts in the memory reached from its
+            # parameter j through d pointers: by its own stores, and
+            # by the functions it passes the parameter on to.
+            puts = {}
+            for t, frm in f['into'].items():
+                base = t.rstrip('*')
+                d = len(t) - len(base)
+                if base[0] == 'P' and d:
+                    j = int(base[1:])
+                    puts.setdefault((j, d), set()).update(
+                        self.came(fid, frm) - {('P', j, d, False)})
+            for y, k, jj in f['args']:
+                if y.endswith('+'):
+                    y = y[:-1]
+                base = y.rstrip('*')
+                if base[0] != 'P':
+                    continue
+                h = self.fn.get(f['calls'].get(k))
+                if h is None:
+                    continue
+                j, e = int(base[1:]), len(y) - len(base)
+                for (pj, d), items in h['puts'].items():
+                    if pj != jj:
+                        continue
+                    got = set()
+                    for it in items:
+                        if it[0] == 'N':
+                            got.add(it)
+                        else:
+                            got |= self.came(
+                                fid, self.site_tokens(f, k, h, it))
+                    dd = min(DEPTH, d + e)
+                    puts.setdefault((j, dd), set()).update(
+                        got - {('P', j, dd, False)})
+            if puts != f['puts']:
+                f['puts'] = puts
+                again = True
+            if again:
+                for c in callers.get(fid, ()):
+                    if c not in queued:
+                        queued.add(c)
+                        work.append(c)
+
+    def site_nodes(self, fid, k, h, it):
+        if it[0] == 'N':
+            return [it[1]]
+        f = self.fn[fid]
+        return [self.q(fid, t) for t in self.site_tokens(f, k, h, it)]
+
+    def link(self, fid, k, callee, new):
+        """Call K of FID goes to CALLEE: arguments in, results out, and
+        what the callee puts where its parameters point."""
+        f = self.fn[fid]
+        h = self.fn.get(callee)
+        res = '%s|C%d' % (fid, k)
+        for x, kk, j in f['args']:
+            if kk != k:
+                continue
+            x = self.q(fid, x)
+            if h is None:
+                to = 'U:' + callee
+            elif j < h['np']:
+                to = callee + '|P%d' % j
+            elif h['va']:
+                to = callee + '|V'
+            else:
+                continue
+            if self.edge(x, to):
+                new.append(x)
+            for sx, st in self.stars(x, to):
+                if self.edge(sx, st):
+                    new.append(sx)
+            if h is not None and j < h['np']:
+                for (pj, d), items in h['puts'].items():
+                    if pj != j:
+                        continue
+                    sx = x
+                    for _ in range(d):
+                        sx = self.star(sx) if sx else None
+                    if not sx:
+                        continue
+                    for it in items:
+                        for n in self.site_nodes(fid, k, h, it):
+                            if self.edge(n, sx):
+                                new.append(n)
+        if h is not None and not h['fresh']:
+            for it in h['rs']:
+                for n in self.site_nodes(fid, k, h, it):
+                    self.join(n, res, new)
+
+    def join(self, a, b, new):
+        """The value A goes to B; what they point to is the same memory."""
+        if self.edge(a, b):
+            new.append(a)
+        for sa, sb in self.stars(a, b):
+            if sa != sb:
+                if self.edge(sa, sb):
+                    new.append(sa)
+                if self.edge(sb, sa):
+                    new.append(sb)
+
+    def resolve(self):
+        """Calls by another name of a function go to the function; the
+        compiler's own builtins are no functions of the program."""
+        al = {}
+        for a in self.alias:
+            f, seen = a, set()
+            while f in self.alias and f not in self.fn and f not in seen:
+                seen.add(f)
+                f = self.alias[f]
+            if a not in self.fn and f in self.fn:
+                al[a] = f
+        for f in self.fn.values():
+            for k, c in list(f['calls'].items()):
+                if c is None:
+                    continue
+                if c in al:
+                    f['calls'][k] = al[c]
+                elif c.startswith(('__builtin_', '__atomic_', '__sync_')):
+                    del f['calls'][k]
+                    f['args'] = [a for a in f['args'] if a[1] != k]
+        ren = {}
+        for a, b in list(self.edges.items()):
+            for n in [a] + list(b):
+                if n.startswith('F:') and n[2:] in al:
+                    ren[n] = 'F:' + al[n[2:]]
+        if ren:
+            self.edges = {ren.get(a, a): {ren.get(n, n) for n in b}
+                          for a, b in self.edges.items()}
+
+    def follow(self):
+        # Two marks per group: the address of a member as it was formed
+        # (exact), and a pointer made from it by arithmetic (moved).
+        gbit = {g: 1 << 2 * i for i, g in enumerate(sorted(self.groups))}
+        self.gbit = gbit
+        self.exact = exact = sum(gbit.values())
+        fbit, fname = {}, []
+        mark = {}               # node -> (groups, functions)
+        self.pred = {}          # (node, group bit) -> node it came from
+        work = []
+        new = []
+        tick('read')
+        self.summaries()
+        tick('summaries')
+        for fid, f in self.fn.items():
+            for k, callee in f['calls'].items():
+                if callee is not None:
+                    self.link(fid, k, callee, new)
+        tick('calls linked')
+        icall = {}              # node -> [(fid, k)]
+        for fid, f in self.fn.items():
+            for x, k in f['targets']:
+                icall.setdefault(self.q(fid, x), []).append((fid, k))
+        linked = set()
+
+        pend = {}               # node -> the marks not yet passed on
+        # A pointer to the memory of a group is not followed through a
+        # member that is a pointer with no type: such a member holds
+        # the addresses of anything, and every reader would count.  The
+        # place is reported instead.
+        memb = sum(b | b << 1 for g, b in gbit.items() if g in self.mem)
+        untyped = self.untyped
+        self.stops = stops = {}  # (member, group bit) -> node it came from
+
+        def add(node, gs, fs, frm):
+            if gs & memb and node in untyped and frm is not None:
+                d = gs & memb
+                gs &= ~memb
+                while d:
+                    b = d & -d
+                    stops.setdefault((node, b), frm)
+                    d &= d - 1
+            og, of = mark.get(node, (0, 0))
+            dg, df = gs & ~og, fs & ~of
+            if not dg and not df:
+                return
+            mark[node] = (og | dg, of | df)
+            d = dg
+            while d:
+                b = d & -d
+                self.pred[(node, b)] = frm
+                d &= d - 1
+            p = pend.get(node)
+            if p is None:
+                pend[node] = (dg, df)
+                work.append(node)
+            else:
+                pend[node] = (p[0] | dg, p[1] | df)
+
+        for g, b in gbit.items():
+            add('S:' + g, b, 0, None)
+        # The memory of a group (the kernel): the address of a variable,
+        # of a member of each object of a struct, of such an object.  A
+        # variable that is not public has its unit in the token.
+        known = set(self.edges)
+        for s in self.edges.values():
+            known |= s
+        for f in self.fn.values():
+            known.update(f['writes'])
+            known.update(f['checks'])
+            for x, k, j in f['args']:
+                if x[0] not in LOCAL:
+                    known.add(x)
+        for g, mem in self.mem.items():
+            if g not in gbit:
+                continue
+            for x in mem:
+                if x.startswith('M:'):
+                    continue
+                add(x, gbit[g], 0, None)
+                if x.startswith('&Y:'):
+                    for n in known:
+                        if n.startswith(x + '@'):
+                            add(n, gbit[g], 0, None)
+        # --from=G:F1,F2: what these functions return is memory of G
+        # (the address of a page's contents: no variable, no type).
+        self.made = {}
+        for g, names in self.makers.items():
+            if g not in gbit:
+                continue
+            # ...and so is what a function returns that hands on the
+            # result of one of them.
+            gives = {fid for fid, f in self.fn.items() if f['names'] & names}
+            more = True
+            while more:
+                more = False
+                for fid, f in self.fn.items():
+                    if fid in gives:
+                        continue
+                    for r in f['rets']:
+                        r = r.rstrip('+')
+                        if r[0] == 'C' and r[1:].isdigit() \
+                           and f['calls'].get(int(r[1:])) in gives:
+                            gives.add(fid)
+                            more = True
+                            break
+            for fid, f in self.fn.items():
+                for k, callee in f['calls'].items():
+                    if callee in gives:
+                        add('%s|C%d' % (fid, k), gbit[g], 0, None)
+                        self.made[g] = self.made.get(g, 0) + 1
+        wm = {}
+
+        def wmask(fid):
+            """The marks of the groups that function FID writes."""
+            if fid not in wm:
+                wm[fid] = sum(b | b << 1 for g, b in gbit.items()
+                              if self.fn[fid]['names'] & self.groups[g][0])
+            return wm[fid]
+        # What a function that cc1tzd did not compile returns, and the
+        # memory it is given a pointer to: anything may be there (a
+        # function pointer the search has not seen).
+        self.unknown = unknown = 1 << 2 * len(gbit)
+        for fid, f in self.fn.items():
+            for k, callee in f['calls'].items():
+                if callee is not None and callee not in self.fn:
+                    res = '%s|C%d' % (fid, k)
+                    add(res, unknown, 0, None)
+                    for x, kk, j in f['args']:
+                        if kk == k:
+                            x = self.q(fid, x)
+                            for sx, _ in self.stars(x, x):
+                                add(sx, unknown, 0, None)
+        nodes = set(self.edges)
+        for s in self.edges.values():
+            nodes |= s
+        for x in list(icall):
+            nodes.add(x)
+        for n in nodes:
+            if n.startswith('F:'):
+                if n not in fbit:
+                    fbit[n] = 1 << len(fname)
+                    fname.append(n[2:])
+                add(n, 0, fbit[n], None)
+        for n in self.moves:
+            nodes.add(n)
+        self.renew = []
+        # Only what is new at a node is passed on; a node that got a new
+        # edge passes on all it has.
+        work = collections.deque(work)
+        while work:
+            n = work.popleft()
+            gs, fs = pend.pop(n)
+            for m in self.edges.get(n, ()):
+                add(m, gs, fs, n)
+            if n in self.moves:
+                add(self.moves[n], (gs & exact) << 1 | gs & ~exact, fs, n)
+            for m, bf in self.backs.get(n, ()):
+                add(m, gs & ~wmask(bf), fs, n)
+            if n in icall and fs:
+                d = fs
+                while d:
+                    i = (d & -d).bit_length() - 1
+                    d &= d - 1
+                    for fid, k in icall[n]:
+                        if (fid, k, i) not in linked:
+                            linked.add((fid, k, i))
+                            new = []
+                            self.link(fid, k, fname[i], new)
+                            for a in new + self.renew:
+                                if a in mark:
+                                    if a not in pend:
+                                        work.append(a)
+                                    pend[a] = mark[a]
+                            self.renew = []
+        tick('marks: %d nodes, %d calls through pointers linked'
+             % (len(mark), len(linked)))
+        self.mark = mark
+        self.icall = icall
+        # Who calls whom, with the calls through function pointers found.
+        self.callees = {}
+        for fid, f in self.fn.items():
+            for callee in f['calls'].values():
+                if callee in self.fn:
+                    self.callees.setdefault(fid, set()).add(callee)
+        for fid, k, i in linked:
+            if fname[i] in self.fn:
+                self.callees.setdefault(fid, set()).add(fname[i])
+
+    def holders(self, wr, ot):
+        """The functions that can hold a group: its writers, and the
+        onetime functions that a function holding it calls."""
+        hold = {fid for fid, f in self.fn.items() if f['names'] & wr}
+        work = list(hold)
+        while work:
+            for c in self.callees.get(work.pop(), ()):
+                if c not in hold and self.fn[c]['names'] & ot:
+                    hold.add(c)
+                    work.append(c)
+        return hold
+
+    def why(self, node, b):
+        path = []
+        seen = set()
+        while node is not None and (node, b) not in seen:
+            seen.add((node, b))
+            path.append(node)
+            node = self.pred.get((node, b))
+            # A moved pointer comes from the address as it was formed.
+            if node is not None and b & self.exact << 1:
+                g = self.mark.get(node, (0, 0))[0]
+                if (not g & b or (node, b) in seen) and g & b >> 1:
+                    b >>= 1
+        path.reverse()
+        out = []
+        for n in path:
+            fid, bar, tok = n.rpartition('|')
+            t = self.say(fid, tok) if bar else self.say(None, n)
+            if not out or out[-1] != t:
+                out.append(t)
+        return ' -> '.join(out)
+
+    def name(self, fid):
+        f = self.fn.get(fid)
+        return f['name'] if f else fid.split('@')[0]
+
+    def say(self, fid, tok):
+        """A node in words."""
+        if tok.endswith('+'):
+            return self.say(fid, tok[:-1]) + ', moved'
+        star = tok.endswith('*')
+        if star:
+            tok = tok.rstrip('*')
+        if tok[0] == '&':
+            tok, pre = tok[1:], 'the address of '
+        else:
+            pre = ''
+        if tok.startswith('S:'):
+            t = 'a member of group ' + tok[2:]
+        elif tok.startswith('D:'):
+            t = 'member ' + tok[2:]
+        elif tok.startswith('Y:'):
+            t = 'variable ' + tok[2:].split('@')[0]
+        elif tok.startswith('F:'):
+            t = 'function ' + self.name(tok[2:])
+        elif tok.startswith('U:'):
+            t = 'function ' + tok[2:] + ' (not compiled by cc1tzd)'
+        elif tok[0] == 'P':
+            t = 'argument %d of %s' % (int(tok[1:]) + 1, self.name(fid))
+        elif tok == 'V':
+            t = 'the variable arguments of ' + self.name(fid)
+        elif tok[0] == 'C':
+            f = self.fn.get(fid)
+            c = f['calls'].get(int(tok[1:])) if f else None
+            t = 'the result of %s in %s' % (
+                self.name(c) if c else 'a call', self.name(fid))
+        elif tok[0] == 'B':
+            t = 'a pointer after a cast in ' + self.name(fid)
+        elif tok[0] in 'LA':
+            t = 'a local of ' + self.name(fid)
+        else:
+            t = tok
+        t = pre + t
+        return 'memory reached from ' + t if star else t
+
+    # Functions that cc1tzd does not compile and that write through
+    # their first argument (the kernel runtime's checked versions).
+    WRITE0 = ('memset', 'memcpy', 'memmove', 'tzd_memset', 'tzd_memcpy',
+              'tzd_memmove')
+
+    def report_memory(self, g, why, most):
+        """The memory group G owns (the kernel): the functions that store
+        into it, and the ones among them that G does not name."""
+        b = self.gbit[g]
+        wr, ot = self.groups[g]
+        hold = self.holders(wr, ot)
+        mem = sorted(self.mem[g])
+        blind = [x[2:] for x in mem if x.startswith('M:')]
+        seeds = [x for x in mem if not x.startswith('M:')]
+        cand = {}
+
+        def direct(x):
+            """The store names the memory itself (the variable, the
+            member): no pointer was followed to get there."""
+            return self.mark[x][0] & b and self.pred.get((x, b), 0) is None
+
+        def take(fid, where, x, lib):
+            if fid not in cand or (direct(x) and not direct(cand[fid][1])):
+                cand[fid] = (where, x, lib)
+        for fid, f in self.fn.items():
+            for x, where in f['writes'].items():
+                if self.mark.get(x, (0, 0))[0] & (b | b << 1):
+                    take(fid, where, x, None)
+            for x, k, j in f['args']:
+                c = f['calls'].get(k)
+                if j != 0 or c is None or c in self.fn:
+                    continue
+                c = c[4:] if c.startswith('tzd_') else c
+                if c not in self.WRITE0:
+                    continue
+                x = self.q(fid, x)
+                if self.mark.get(x, (0, 0))[0] & (b | b << 1):
+                    take(fid, f['where'], x, c)
+
+        def good(fid):
+            where, x, lib = cand[fid]
+            return fid in hold and (lib is None or lib in wr | ot)
+
+        def key(fid):
+            return (self.name(fid), cand[fid][0],
+                    frozenset(self.fn[fid]['names']))
+        ok = [fid for fid in cand if good(fid)]
+        miss = sorted((fid for fid in cand if not good(fid)),
+                      key=lambda fid: (not direct(cand[fid][1]),
+                                       self.name(fid), fid))
+        nok = len({key(fid) for fid in ok})
+        nmiss = len({key(fid) for fid in miss})
+        ndir = len({key(fid) for fid in miss if direct(cand[fid][1])})
+        if seeds:
+            print('tzd-flow: group %s: its memory is %d place(s) the search '
+                  'knows (variables, members of a struct); %d function(s) '
+                  'store into them: %d named by the group, %d not (%d of '
+                  'these name the memory in the store; %d store through a '
+                  'pointer the search followed)' %
+                  (g, len(seeds), nok + nmiss, nok, nmiss, ndir,
+                   nmiss - ndir))
+        if g in self.makers:
+            print('tzd-flow: group %s: taking what %s return(s) as its '
+                  'memory (%d call(s)): %d function(s) store through it: %d '
+                  'named by the group, %d not' %
+                  (g, ', '.join(sorted(self.makers[g])),
+                   self.made.get(g, 0), nok + nmiss, nok, nmiss))
+        else:
+            for m in blind:
+                print('tzd-flow: group %s: memory %s is told at run time '
+                      'only (no variable, no type): the search does not see '
+                      'who writes it' % (g, m))
+        # Where the search stops: stated by the group (kept=), or lost.
+        lost = 0
+        stated = self.kept.get(g, set())
+        met = set()
+        for (m, sb), frm in sorted(self.stops.items()):
+            if sb not in (b, b << 1) or m in met:
+                continue
+            met.add(m)
+            if m in stated:
+                if most is None:
+                    print('tzd-flow: group %s: a pointer to its memory is '
+                          'kept in member %s, a pointer with no type, as '
+                          'the group states: the search stops there (%s)'
+                          % (g, m[2:], self.why(frm, sb)))
+                continue
+            lost += 1
+            print('tzd-flow: group %s: cannot follow: a pointer to its '
+                  'memory is kept in member %s, a pointer with no type, '
+                  'and the search stops there (%s).  State it: // @tzd '
+                  'kept=%s group=%s' % (g, m[2:], self.why(frm, sb),
+                                        m[2:], g))
+        if most is None:
+            for m in sorted(stated - met):
+                print('tzd-flow: group %s: kept=%s is stated, but the '
+                      'search finds no pointer to its memory there'
+                      % (g, m[2:]))
+        shown = set()
+        for fid in miss:
+            where, x, lib = cand[fid]
+            if key(fid) in shown:
+                continue
+            if most is not None and len(shown) >= most:
+                print('tzd-flow: group %s: ... and %d more (tzd-flow '
+                      '--group=%s PROGRAM lists them all)'
+                      % (g, nmiss - len(shown), g))
+                break
+            shown.add(key(fid))
+            f = self.fn[fid]
+            if lib is not None and fid in hold:
+                print('tzd-flow: group %s: %s (%s) passes its memory to %s, '
+                      'which the group does not name' %
+                      (g, self.name(fid), where, lib))
+            elif f['names'] & ot:
+                print('tzd-flow: group %s: %s (%s) stores into its memory; '
+                      'onetime= names it, but no function that holds the '
+                      'group calls it (name the callers on the way too)'
+                      % (g, self.name(fid), where))
+            else:
+                print('tzd-flow: group %s: %s (%s) %s%s and is not named by '
+                      'the group' %
+                      (g, self.name(fid), where,
+                       'stores into its memory' if lib is None
+                       else 'passes its memory to %s' % lib,
+                       '' if direct(x) else ' (through a pointer that may '
+                       'be to it)'))
+            if why:
+                # The path of the mark the pointer has: as the address
+                # was formed, or after pointer arithmetic.
+                print('    ' + self.why(
+                    x, b if self.mark[x][0] & b else b << 1))
+        return lost
+
+    def report(self, only, why, most=None):
+        lost = 0
+        for g in sorted(self.groups):
+            if only and g != only:
+                continue
+            if g in self.mem:
+                lost += self.report_memory(g, why, most)
+                if g not in self.sources:
+                    continue
+            b = self.gbit[g]
+            wr, ot = self.groups[g]
+            named = wr | ot
+            hold = self.holders(wr, ot)
+            size = self.gsize.get(g, 0)
+            cand = {}
+            for fid, f in self.fn.items():
+                for x, (where, ext) in f['checks'].items():
+                    gs = self.mark.get(x, (0, 0))[0]
+                    # A pointer made by arithmetic: any check on it.  The
+                    # address as it was formed: a check that ends past
+                    # the smallest member of the group.
+                    if gs & b << 1:
+                        cand.setdefault(fid, (where, x, b << 1))
+                    elif gs & b and (ext is None or ext > size):
+                        cand.setdefault(fid, (where, x, b))
+            ok = sorted(fid for fid in cand if fid in hold)
+            miss = sorted((fid for fid in cand if fid not in hold),
+                          key=lambda fid: (self.name(fid), fid))
+            src = self.sources.get(g, [])
+            # A function of a header is in every file that uses it: once
+            # (once for each set of names it has there).
+            def key(fid):
+                return (self.name(fid), cand[fid][0],
+                        frozenset(self.fn[fid]['names']))
+            nok = len({key(fid) for fid in ok})
+            nmiss = len({key(fid) for fid in miss})
+            print('tzd-flow: group %s: its members\' addresses are formed '
+                  'in %d place(s); %d function(s) may reach past them: %d '
+                  'named by the group, %d not' %
+                  (g, len(set(src)), nok + nmiss, nok, nmiss))
+            shown = set()
+            for fid in miss:
+                where, x, xb = cand[fid]
+                if key(fid) in shown:
+                    continue
+                if most is not None and len(shown) >= most:
+                    print('tzd-flow: group %s: ... and %d more (tzd-flow '
+                          '--group=%s PROGRAM lists them all)'
+                          % (g, nmiss - len(shown), g))
+                    break
+                shown.add(key(fid))
+                also = sorted(self.fn[fid]['names'] - {self.name(fid)})
+                if len(also) > 4:
+                    also = also[:4] + ['... (%d names)' % len(also)]
+                if self.fn[fid]['names'] & ot:
+                    # Named, but the permission of onetime= does not get
+                    # there: every function on the way must be named.
+                    print('tzd-flow: group %s: %s (%s) may reach past a '
+                          'member; onetime= names it, but no function that '
+                          'holds the group calls it (name the callers on '
+                          'the way too)' % (g, self.name(fid), where))
+                else:
+                    print('tzd-flow: group %s: %s (%s) may reach past a '
+                          'member and is not named by the group%s' %
+                          (g, self.name(fid), where,
+                           ' (its names: %s)' % ', '.join(also)
+                           if also else ''))
+                if why:
+                    print('    ' + self.why(x, xb))
+            # Where the search stops.
+            for n, (gs, fs) in sorted(self.mark.items()):
+                if not gs & (b | b << 1):
+                    continue
+                if n.startswith('U:'):
+                    # The kernel's run time has memset as tzd_memset: it
+                    # checks under the name the group lists.
+                    u = n[2:]
+                    if u in named or (u.startswith('tzd_')
+                                      and u[4:] in self.WRITE0
+                                      and u[4:] in named):
+                        continue
+                    lost += 1
+                    print('tzd-flow: group %s: cannot follow: the pointer '
+                          'is passed to %s, which cc1tzd did not compile '
+                          'and the group does not name' % (g, n[2:]))
+                    if why:
+                        print('    ' + self.why(n, b if gs & b else b << 1))
+            said = set()
+            for fid, f in sorted(self.fn.items()):
+                for x, k, j in f['args']:
+                    if f['calls'].get(k, 0) is not None or (fid, k) in said:
+                        continue
+                    x = self.q(fid, x)
+                    xg = self.mark.get(x, (0, 0))[0]
+                    if not xg & (b | b << 1):
+                        continue
+                    tg = [self.q(fid, t) for t, kk in f['targets'] if kk == k]
+                    if any(self.mark.get(t, (0, 0))[1] for t in tg):
+                        continue
+                    # No function is ever stored there, in a program
+                    # that was searched whole: the call cannot be made.
+                    if not any(self.mark.get(t, (0, 0))[0] & self.unknown
+                               for t in tg):
+                        continue
+                    lost += 1
+                    said.add((fid, k))
+                    print('tzd-flow: group %s: cannot follow: in %s (%s) '
+                          'the pointer is passed to a call through a '
+                          'function pointer for which no function is found'
+                          % (g, self.name(fid), f['where']))
+                    if why:
+                        print('    ' + self.why(x, b if xg & b else b << 1))
+        return lost
+
+
+def main(argv):
+    strict = why = unsearched = every = False
+    only = None
+    files = []
+    extra = []
+    makers = []
+    for a in argv:
+        if a == '--strict':
+            strict = True
+        elif a == '--why':
+            why = True
+        elif a.startswith('--group='):
+            only = a[8:]
+        elif a.startswith('--with='):
+            extra.append(a[7:])
+        elif a.startswith('--from='):
+            makers.append(a[7:])
+        elif a == '--unsearched':
+            unsearched = True
+        elif a == '--all':
+            every = True
+        elif a in ('-h', '--help'):
+            print(__doc__)
+            return 0
+        else:
+            files.append(a)
+    if not files:
+        print(__doc__)
+        return 2
+    p = Prog()
+    for f in files:
+        p.read(f)
+    p.resolve()
+    if unsearched:
+        # Every function that is called and that cc1tzd did not compile.
+        seen = {}
+        for fid, f in p.fn.items():
+            for k, callee in f['calls'].items():
+                if callee is not None and callee not in p.fn:
+                    seen[callee] = seen.get(callee, 0) + 1
+        for c in sorted(seen):
+            print('%s %d' % (c, seen[c]))
+        return 0
+    # --with=G:writer=N1,N2 / --with=G:onetime=N1: the list as it would be
+    # with these names added to the group.
+    for e in extra:
+        g, _, rest = e.partition(':')
+        kind, _, names = rest.partition('=')
+        if g not in p.groups or kind not in ('writer', 'onetime'):
+            print('tzd-flow: --with=%s: no such group, or not writer=/'
+                  'onetime=' % e, file=sys.stderr)
+            return 2
+        p.groups[g][kind == 'onetime'].update(filter(None, names.split(',')))
+    for e in makers:
+        g, _, names = e.partition(':')
+        if g not in p.groups or not names:
+            print('tzd-flow: --from=%s: no such group, or no function'
+                  % e, file=sys.stderr)
+            return 2
+        p.makers.setdefault(g, set()).update(filter(None, names.split(',')))
+        p.mem.setdefault(g, set())
+    if not p.groups:
+        return 0
+    p.follow()
+    # At a link the list of one group is cut short; asked for, it is whole.
+    lost = p.report(only, why, None if only or why or every else 20)
+    return 1 if strict and lost else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

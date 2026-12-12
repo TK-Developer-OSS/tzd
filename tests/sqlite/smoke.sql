@@ -1,0 +1,26 @@
+PRAGMA journal_mode=WAL;
+CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT, score REAL);
+CREATE INDEX u_name ON u(name);
+BEGIN;
+WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<20000)
+INSERT INTO u(name,score) SELECT 'user'||x, x*0.5 FROM c;
+COMMIT;
+SELECT count(*), sum(score), min(name), max(name) FROM u;
+SELECT name FROM u WHERE name='user12345';
+BEGIN; DELETE FROM u WHERE id%2=0; ROLLBACK;
+SELECT count(*) FROM u;
+UPDATE u SET score=score+1 WHERE id<100;
+SELECT printf('%.2f', avg(score)) FROM u;
+CREATE VIRTUAL TABLE doc USING fts5(body);
+INSERT INTO doc VALUES('the quick brown fox'),('jumps over the lazy dog'),('quick brown dogs');
+SELECT rowid, highlight(doc,0,'[',']') FROM doc WHERE doc MATCH 'quick AND brown' ORDER BY rowid;
+CREATE VIRTUAL TABLE rt USING rtree(id, x0, x1, y0, y1);
+INSERT INTO rt VALUES(1,0,10,0,10),(2,5,15,5,15),(3,20,30,20,30);
+SELECT id FROM rt WHERE x0<=12 AND x1>=6 ORDER BY id;
+SELECT json_extract('{"a":[1,2,{"b":"c"}]}','$.a[2].b'), json_group_array(id) FROM (SELECT id FROM u LIMIT 3);
+SELECT group_concat(name, ',') FROM (SELECT name FROM u ORDER BY score DESC LIMIT 3);
+CREATE TABLE w AS SELECT id, score, rank() OVER (ORDER BY score DESC) r FROM u WHERE id<10;
+SELECT * FROM w ORDER BY r LIMIT 3;
+PRAGMA integrity_check;
+VACUUM;
+PRAGMA wal_checkpoint(TRUNCATE);
