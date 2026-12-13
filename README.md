@@ -22,6 +22,8 @@ Since being hard to tell apart is inconvenient, I write it as TzD for short.
 
 Reaching the current goal takes a very large amount of AI cost. To help release a finished version as soon as possible, please consider a donation. As a thank-you, supporters who ask in their Ko-fi message will be listed by name (or handle) in [Special Thanks](#special-thanks).
 
+Details (purpose, use of funds, terms): [Supporting TzD](docs/donate/README.md) / [寄付のお願い(日本語)](docs/donate/jp/README.md)
+
 [![Support TzD on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/tk110835)
 
 ---
